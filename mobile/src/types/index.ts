@@ -15,7 +15,7 @@ export interface Team {
   id: string;
   name: string;
   ownerId: string;
-  ownerName: string;
+  ownerName: string | null;
   memberCount: number;
   createdAt: string;
 }
@@ -72,6 +72,8 @@ export interface CreateContainerDto {
   color?: string;
   parentId?: string;
   teamId?: string;
+  /** B4: UUID de una etiqueta preimpresa para vincular (409 si ya está en uso). */
+  qrCode?: string;
 }
 
 // Item types
@@ -80,8 +82,14 @@ export interface Item {
   name: string;
   description: string | null;
   category: string | null;
+  /**
+   * En listados/detalle/búsqueda/prestados viene ligero (miniatura o URL
+   * remota; puede ser ''). La foto completa solo en GET /items/:id.
+   */
   imageUrl: string;
   thumbnailUrl: string | null;
+  /** B1: true si existe foto completa en GET /items/:id. Opcional: la caché antigua no lo trae. */
+  hasFullImage?: boolean;
   aiTags: string[];
   aiConfidence: number | null;
   containerId: string;

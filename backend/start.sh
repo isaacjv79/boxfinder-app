@@ -1,9 +1,9 @@
 #!/bin/sh
+set -e
 
-# Run database migrations
-echo "Running database migrations..."
-npx prisma migrate deploy
+echo "Aplicando migraciones..."
+# Usa el prisma fijado en dependencies (no descarga otra versión).
+./node_modules/.bin/prisma migrate deploy
 
-# Start the application
-echo "Starting application..."
-node dist/main.js
+echo "Iniciando API..."
+exec node dist/main.js

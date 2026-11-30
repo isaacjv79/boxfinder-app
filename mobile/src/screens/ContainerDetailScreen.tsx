@@ -1,4 +1,4 @@
-import React, {useState, useCallback} from 'react';
+import React, {useState, useCallback, useRef} from 'react';
 import {
   View,
   Text,
@@ -14,44 +14,82 @@ import {useRoute, useNavigation, RouteProp, useFocusEffect} from '@react-navigat
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import QRCode from 'react-native-qrcode-svg';
 import {RootStackParamList, ContainerWithItems, Item, ContainerChild} from '../types';
-import {api} from '../services/api';
+import {api, isFromCache} from '../services/api';
+import {describeApiError} from '../services/errors';
+import {isTempId} from '../services/ids';
+import {HIT_SLOP} from '../components/hitSlop';
 
 type RouteProps = RouteProp<RootStackParamList, 'ContainerDetail'>;
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
+function loadErrorMessage(error: unknown): string {
+  const info = describeApiError(error);
+  switch (info.kind) {
+    case 'notFound':
+      return 'Esta caja ya no existe o fue eliminada.';
+    case 'forbidden':
+      return 'Esta caja pertenece a otro usuario o a un equipo al que no perteneces.';
+    case 'network':
+    case 'timeout':
+      return 'Sin conexión o el servidor no responde. Intenta de nuevo.';
+    default:
+      return info.message;
+  }
+}
+
 export const ContainerDetailScreen: React.FC = () => {
   const route = useRoute<RouteProps>();
   const navigation = useNavigation<NavigationProp>();
+  const containerId = route.params.containerId;
   const [container, setContainer] = useState<ContainerWithItems | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [fromCache, setFromCache] = useState(false);
   const [showQR, setShowQR] = useState(false);
+  // Evita cerrar la pantalla si ya hay datos y solo falla el refresco.
+  const hasDataRef = useRef(false);
+
+  const loadContainer = useCallback(async () => {
+    try {
+      const data = await api.getContainer(containerId);
+      hasDataRef.current = true;
+      setContainer(data);
+      setFromCache(isFromCache(data));
+      setLoadError(null);
+    } catch (error) {
+      const message = loadErrorMessage(error);
+      if (hasDataRef.current) {
+        // Se conservan los datos en pantalla; solo se avisa.
+        Alert.alert('No se pudo actualizar la caja', message);
+      } else {
+        setLoadError(message);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [containerId]);
 
   useFocusEffect(
     useCallback(() => {
       loadContainer();
-    }, [route.params.containerId])
+    }, [loadContainer]),
   );
 
-  const loadContainer = async () => {
-    try {
-      const data = await api.getContainer(route.params.containerId);
-      setContainer(data);
-    } catch (error) {
-      Alert.alert('Error', 'No se pudo cargar el contenedor');
-      navigation.goBack();
-    } finally {
-      setLoading(false);
-    }
+  const retry = () => {
+    setLoading(true);
+    setLoadError(null);
+    loadContainer();
   };
 
   const handleEditItem = (item: Item) => {
+    // El artículo de la lista es ligero (miniatura); EditItem trae la foto completa.
     navigation.navigate('EditItem', {item});
   };
 
   const handleDeleteItem = async (item: Item) => {
     Alert.alert(
-      'Eliminar Articulo',
-      `Estas seguro de eliminar "${item.name}"?`,
+      'Eliminar artículo',
+      `¿Estás seguro de eliminar "${item.name}"?`,
       [
         {text: 'Cancelar', style: 'cancel'},
         {
@@ -59,10 +97,13 @@ export const ContainerDetailScreen: React.FC = () => {
           style: 'destructive',
           onPress: async () => {
             try {
-              await api.deleteItem(item.id);
+              await api.deleteItem(item.id, item.containerId || containerId);
               loadContainer();
             } catch (error) {
-              Alert.alert('Error', 'No se pudo eliminar el articulo');
+              Alert.alert(
+                'No se pudo eliminar el artículo',
+                describeApiError(error).message,
+              );
             }
           },
         },
@@ -74,46 +115,57 @@ export const ContainerDetailScreen: React.FC = () => {
     navigation.push('ContainerDetail', {containerId: child.id});
   };
 
-  const renderItem = ({item}: {item: Item}) => (
-    <TouchableOpacity
-      style={styles.itemCard}
-      onPress={() => handleEditItem(item)}
-      onLongPress={() => handleDeleteItem(item)}>
-      <Image
-        source={{uri: item.thumbnailUrl || item.imageUrl}}
-        style={styles.itemImage}
-      />
-      <View style={styles.itemInfo}>
-        <Text style={styles.itemName} numberOfLines={2}>
-          {item.name}
-        </Text>
-        {item.category && (
-          <Text style={styles.itemCategory}>{item.category}</Text>
-        )}
-        {item.isBorrowed && (
-          <View style={styles.borrowedBadge}>
-            <Text style={styles.borrowedBadgeText}>Prestado</Text>
+  const renderItem = ({item}: {item: Item}) => {
+    const imageUri = item.thumbnailUrl || item.imageUrl;
+    return (
+      <TouchableOpacity
+        style={styles.itemCard}
+        onPress={() => handleEditItem(item)}
+        onLongPress={() => handleDeleteItem(item)}
+        accessibilityRole="button"
+        accessibilityLabel={item.name}
+        accessibilityHint="Toca para editar, mantén presionado para eliminar">
+        {imageUri ? (
+          <Image source={{uri: imageUri}} style={styles.itemImage} />
+        ) : (
+          <View style={[styles.itemImage, styles.imagePlaceholder]}>
+            <Text style={styles.imagePlaceholderText}>📷</Text>
           </View>
         )}
-        {item.aiConfidence && !item.isBorrowed && (
-          <Text style={styles.confidence}>
-            IA: {Math.round(item.aiConfidence * 100)}%
+        <View style={styles.itemInfo}>
+          <Text style={styles.itemName} numberOfLines={2}>
+            {item.name}
           </Text>
-        )}
-      </View>
-    </TouchableOpacity>
-  );
+          {!!item.category && (
+            <Text style={styles.itemCategory}>{item.category}</Text>
+          )}
+          {item.isBorrowed && (
+            <View style={styles.borrowedBadge}>
+              <Text style={styles.borrowedBadgeText}>Prestado</Text>
+            </View>
+          )}
+          {item.aiConfidence != null && item.aiConfidence > 0 && !item.isBorrowed && (
+            <Text style={styles.confidence}>
+              IA: {Math.round(item.aiConfidence * 100)}%
+            </Text>
+          )}
+        </View>
+      </TouchableOpacity>
+    );
+  };
 
   const renderChildContainer = ({item}: {item: ContainerChild}) => (
     <TouchableOpacity
       style={styles.childCard}
-      onPress={() => navigateToChild(item)}>
+      onPress={() => navigateToChild(item)}
+      accessibilityRole="button"
+      accessibilityLabel={`Abrir caja ${item.name}`}>
       <View style={styles.childIcon}>
         <Text style={styles.childIconText}>📦</Text>
       </View>
       <View style={styles.childInfo}>
         <Text style={styles.childName}>{item.name}</Text>
-        {item.location && (
+        {!!item.location && (
           <Text style={styles.childLocation}>{item.location}</Text>
         )}
       </View>
@@ -130,40 +182,43 @@ export const ContainerDetailScreen: React.FC = () => {
   }
 
   if (!container) {
-    return null;
-  }
-
-  const hasChildren = container.children && container.children.length > 0;
-
-  return (
-    <View style={styles.container}>
-      {/* Header */}
-      <View style={styles.header}>
+    return (
+      <View style={styles.loadingContainer}>
+        <Text style={styles.emptyText}>No se pudo abrir la caja</Text>
+        <Text style={[styles.emptySubtext, styles.errorMessage]}>
+          {loadError ?? 'Ocurrió un error inesperado.'}
+        </Text>
         <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => navigation.goBack()}>
-          <Text style={styles.backButtonText}>{'<'}</Text>
-        </TouchableOpacity>
-        <View style={styles.headerInfo}>
-          <Text style={styles.containerName}>{container.name}</Text>
-          <Text style={styles.containerLocation}>
-            Ubicacion: {container.location}
-          </Text>
-        </View>
-        <TouchableOpacity
-          style={styles.editButton}
-          onPress={() => navigation.navigate('EditContainer', {container})}>
-          <Text style={styles.editButtonText}>Editar</Text>
+          style={styles.retryButton}
+          onPress={retry}
+          accessibilityRole="button">
+          <Text style={styles.addButtonText}>Reintentar</Text>
         </TouchableOpacity>
         <TouchableOpacity
-          style={styles.qrButton}
-          onPress={() => setShowQR(!showQR)}>
-          <Text style={styles.qrButtonText}>QR</Text>
+          style={styles.secondaryButton}
+          onPress={() => navigation.goBack()}
+          accessibilityRole="button">
+          <Text style={styles.secondaryButtonText}>Volver</Text>
         </TouchableOpacity>
       </View>
+    );
+  }
+
+  const hasChildren = !!container.children && container.children.length > 0;
+  const qrPending = isTempId(container.id);
+
+  const listHeader = (
+    <View>
+      {fromCache && (
+        <View style={styles.cachedBanner}>
+          <Text style={styles.cachedBannerText}>
+            Mostrando datos guardados en el teléfono
+          </Text>
+        </View>
+      )}
 
       {/* Path Breadcrumb */}
-      {container.path && (
+      {!!container.path && (
         <View style={styles.pathContainer}>
           <Text style={styles.pathLabel}>Ruta:</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false}>
@@ -173,7 +228,7 @@ export const ContainerDetailScreen: React.FC = () => {
       )}
 
       {/* Team Badge */}
-      {container.teamName && (
+      {!!container.teamName && (
         <View style={styles.teamBadgeContainer}>
           <View style={styles.teamBadge}>
             <Text style={styles.teamBadgeIcon}>👥</Text>
@@ -185,17 +240,25 @@ export const ContainerDetailScreen: React.FC = () => {
       {/* QR Code Display */}
       {showQR && (
         <View style={styles.qrContainer}>
-          <View style={styles.qrWrapper}>
-            <QRCode
-              value={container.qrCode}
-              size={200}
-              backgroundColor="#fff"
-              color="#000"
-            />
-          </View>
-          <Text style={styles.qrHint}>
-            Escanea este codigo para agregar articulos
-          </Text>
+          {qrPending ? (
+            <Text style={styles.qrHint}>
+              El código QR estará disponible cuando se sincronice
+            </Text>
+          ) : (
+            <>
+              <View style={styles.qrWrapper}>
+                <QRCode
+                  value={container.qrCode}
+                  size={200}
+                  backgroundColor="#fff"
+                  color="#000"
+                />
+              </View>
+              <Text style={styles.qrHint}>
+                Escanea este código para ver el contenido de la caja
+              </Text>
+            </>
+          )}
         </View>
       )}
 
@@ -203,7 +266,7 @@ export const ContainerDetailScreen: React.FC = () => {
       {hasChildren && (
         <View style={styles.childrenSection}>
           <Text style={styles.sectionTitle}>
-            Sub-contenedores ({container.children?.length})
+            Cajas dentro ({container.children?.length})
           </Text>
           <FlatList
             data={container.children}
@@ -216,6 +279,47 @@ export const ContainerDetailScreen: React.FC = () => {
         </View>
       )}
 
+      <Text style={[styles.sectionTitle, styles.itemsTitle]}>
+        Artículos ({container.items?.length || 0})
+      </Text>
+    </View>
+  );
+
+  return (
+    <View style={styles.container}>
+      {/* Header */}
+      <View style={styles.header}>
+        <TouchableOpacity
+          style={styles.backButton}
+          onPress={() => navigation.goBack()}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel="Volver">
+          <Text style={styles.backButtonText}>{'<'}</Text>
+        </TouchableOpacity>
+        <View style={styles.headerInfo}>
+          <Text style={styles.containerName}>{container.name}</Text>
+          <Text style={styles.containerLocation}>
+            Ubicación: {container.location}
+          </Text>
+        </View>
+        <TouchableOpacity
+          style={styles.editButton}
+          onPress={() => navigation.navigate('EditContainer', {container})}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button">
+          <Text style={styles.editButtonText}>Editar</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.qrButton}
+          onPress={() => setShowQR(!showQR)}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel={showQR ? 'Ocultar código QR' : 'Mostrar código QR'}>
+          <Text style={styles.qrButtonText}>QR</Text>
+        </TouchableOpacity>
+      </View>
+
       {/* Items List */}
       <FlatList
         data={container.items}
@@ -223,16 +327,16 @@ export const ContainerDetailScreen: React.FC = () => {
         keyExtractor={item => item.id}
         numColumns={2}
         contentContainerStyle={styles.list}
-        ListHeaderComponent={
-          <Text style={styles.sectionTitle}>
-            Articulos ({container.items?.length || 0})
-          </Text>
-        }
+        ListHeaderComponent={listHeader}
+        removeClippedSubviews
+        initialNumToRender={8}
+        maxToRenderPerBatch={8}
+        windowSize={7}
         ListEmptyComponent={
           <View style={styles.emptyContainer}>
-            <Text style={styles.emptyText}>Sin articulos</Text>
+            <Text style={styles.emptyText}>Sin artículos</Text>
             <Text style={styles.emptySubtext}>
-              Usa el escaner para agregar articulos
+              Presiona «Agregar artículos» para tomar fotos de lo que guardas
             </Text>
           </View>
         }
@@ -246,8 +350,9 @@ export const ContainerDetailScreen: React.FC = () => {
             containerId: container.id,
             qrCode: container.qrCode,
           })
-        }>
-        <Text style={styles.addButtonText}>+ Agregar Articulos</Text>
+        }
+        accessibilityRole="button">
+        <Text style={styles.addButtonText}>+ Agregar artículos</Text>
       </TouchableOpacity>
     </View>
   );
@@ -442,6 +547,47 @@ const styles = StyleSheet.create({
     width: '100%',
     aspectRatio: 1,
     backgroundColor: '#0f3460',
+  },
+  imagePlaceholder: {
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  imagePlaceholderText: {
+    fontSize: 32,
+    opacity: 0.5,
+  },
+  cachedBanner: {
+    backgroundColor: '#16213e',
+    paddingVertical: 6,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+  },
+  cachedBannerText: {
+    color: '#aaa',
+    fontSize: 12,
+  },
+  itemsTitle: {
+    marginTop: 8,
+  },
+  errorMessage: {
+    textAlign: 'center',
+    paddingHorizontal: 30,
+  },
+  retryButton: {
+    marginTop: 20,
+    backgroundColor: '#e94560',
+    paddingHorizontal: 30,
+    paddingVertical: 14,
+    borderRadius: 12,
+  },
+  secondaryButton: {
+    marginTop: 12,
+    paddingHorizontal: 30,
+    paddingVertical: 14,
+  },
+  secondaryButtonText: {
+    color: '#888',
+    fontSize: 16,
   },
   itemInfo: {
     padding: 12,

@@ -1,8 +1,18 @@
-import { IsString, IsNotEmpty, IsInt, IsOptional, Min } from 'class-validator';
+import { Transform } from 'class-transformer';
+import {
+  IsString,
+  IsNotEmpty,
+  IsInt,
+  IsOptional,
+  IsUUID,
+  MaxLength,
+  Min,
+} from 'class-validator';
 
 export class CreateContainerDto {
   @IsString()
   @IsNotEmpty()
+  @MaxLength(200)
   name: string;
 
   @IsInt()
@@ -11,14 +21,17 @@ export class CreateContainerDto {
 
   @IsString()
   @IsNotEmpty()
+  @MaxLength(10)
   column: string; // A, B, C, etc.
 
   @IsString()
   @IsOptional()
+  @MaxLength(2000)
   description?: string;
 
   @IsString()
   @IsOptional()
+  @MaxLength(50)
   color?: string; // Hex color for visual identification
 
   @IsString()
@@ -28,11 +41,20 @@ export class CreateContainerDto {
   @IsString()
   @IsOptional()
   teamId?: string; // Team ID for shared containers
+
+  /** Etiqueta QR preimpresa a vincular (UUID). */
+  @IsOptional()
+  @Transform(({ value }) =>
+    typeof value === 'string' ? value.trim().toLowerCase() : value,
+  )
+  @IsUUID('all', { message: 'qrCode debe ser un UUID válido' })
+  qrCode?: string;
 }
 
 export class UpdateContainerDto {
   @IsString()
   @IsOptional()
+  @MaxLength(200)
   name?: string;
 
   @IsInt()
@@ -42,40 +64,26 @@ export class UpdateContainerDto {
 
   @IsString()
   @IsOptional()
+  @MaxLength(10)
   column?: string;
 
   @IsString()
   @IsOptional()
+  @MaxLength(2000)
   description?: string;
 
   @IsString()
   @IsOptional()
+  @MaxLength(50)
   color?: string;
 
+  /** `null` o '' quita la caja padre. Solo el dueño puede cambiarlo. */
   @IsString()
   @IsOptional()
-  parentId?: string;
+  parentId?: string | null;
 
+  /** `null` o '' quita el equipo. Solo el dueño puede cambiarlo. */
   @IsString()
   @IsOptional()
-  teamId?: string;
-}
-
-export class ContainerResponse {
-  id: string;
-  name: string;
-  location: string;
-  row: number;
-  column: string;
-  description: string | null;
-  qrCode: string;
-  color: string | null;
-  itemCount: number;
-  parentId: string | null;
-  parentName: string | null;
-  teamId: string | null;
-  teamName: string | null;
-  path: string; // Full path like "Garage > Shelf A > Box 1"
-  createdAt: Date;
-  updatedAt: Date;
+  teamId?: string | null;
 }

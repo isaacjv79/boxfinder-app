@@ -1,43 +1,35 @@
-FROM node:20-alpine AS builder
-
+FROM node:22-alpine AS builder
+RUN apk add --no-cache openssl
 WORKDIR /app
 
-# Install all dependencies (including dev for build)
 COPY package*.json ./
 RUN npm ci
 
-# Copy source
-COPY . .
-
-# Generate Prisma client
+COPY prisma ./prisma
 RUN npx prisma generate
 
-# Build
-RUN npm run build
+COPY tsconfig*.json nest-cli.json ./
+COPY src ./src
+RUN npm run build \
+  && npm prune --omit=dev
 
-# Production stage
-FROM node:20-alpine
-
+# --- Imagen final ---
+FROM node:22-alpine
+RUN apk add --no-cache openssl
+ENV NODE_ENV=production
 WORKDIR /app
 
-# Copy package files and install production only
-COPY package*.json ./
-RUN npm ci --omit=dev
-
-# Copy built files and prisma
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
-COPY --from=builder /app/prisma ./prisma
-
-# Copy start script
-COPY start.sh ./
+COPY --from=builder --chown=node:node /app/package*.json ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --from=builder --chown=node:node /app/prisma ./prisma
+COPY --chown=node:node start.sh ./
 RUN chmod +x start.sh
 
-# Generate Prisma client in production
-RUN npx prisma generate
-
-# Expose port
+USER node
 EXPOSE 3000
 
-# Start with migrations
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:3000/api/health >/dev/null || exit 1
+
 CMD ["./start.sh"]

@@ -33,12 +33,10 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
-	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>BoxFinder needs your location to organize containers by area.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>BoxFinder needs camera access to take photos of items and scan QR codes.</string>
+	<string>BoxFinder usa la cámara para escanear el código QR de tus cajas y tomar fotos de tus artículos.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>BoxFinder needs photo library access to save and select item photos.</string>
+	<string>BoxFinder usa tu fototeca para que elijas fotos de tus artículos.</string>
 	<key>RCTNewArchEnabled</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>

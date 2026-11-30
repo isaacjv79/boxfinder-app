@@ -2,6 +2,15 @@ import NetInfo, {NetInfoState} from '@react-native-community/netinfo';
 
 type NetworkStatusListener = (isConnected: boolean) => void;
 
+// isInternetReachable distingue "WiFi sin internet"; es null mientras NetInfo
+// no lo ha comprobado, y entonces se usa isConnected.
+function computeConnected(state: NetInfoState): boolean {
+  if (state.isInternetReachable !== null && state.isInternetReachable !== undefined) {
+    return state.isInternetReachable;
+  }
+  return state.isConnected ?? false;
+}
+
 class NetworkStatusManager {
   private listeners: Set<NetworkStatusListener> = new Set();
   private isConnected: boolean = true;
@@ -14,7 +23,7 @@ class NetworkStatusManager {
 
     this.unsubscribe = NetInfo.addEventListener((state: NetInfoState) => {
       const wasConnected = this.isConnected;
-      this.isConnected = state.isConnected ?? false;
+      this.isConnected = computeConnected(state);
 
       // Notify listeners only when status changes
       if (wasConnected !== this.isConnected) {
@@ -24,7 +33,7 @@ class NetworkStatusManager {
 
     // Get initial state
     NetInfo.fetch().then((state: NetInfoState) => {
-      this.isConnected = state.isConnected ?? false;
+      this.isConnected = computeConnected(state);
       this.notifyListeners();
     });
   }
@@ -51,7 +60,7 @@ class NetworkStatusManager {
 
   async checkConnection(): Promise<boolean> {
     const state = await NetInfo.fetch();
-    this.isConnected = state.isConnected ?? false;
+    this.isConnected = computeConnected(state);
     return this.isConnected;
   }
 

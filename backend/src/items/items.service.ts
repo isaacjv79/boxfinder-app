@@ -1,13 +1,31 @@
 import {
+  BadRequestException,
   Injectable,
-  NotFoundException,
-  ForbiddenException,
   Logger,
+  NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { v2 as cloudinary } from 'cloudinary';
+import { Prisma } from '@prisma/client';
+import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
 import { PrismaService } from '../prisma/prisma.service';
 import { VisionService } from '../vision/vision.service';
+import { ContainerAccessService } from '../access/container-access.service';
+import {
+  cleanStoredDataUrl,
+  InvalidImageError,
+  isDataUrl,
+  makeThumbnailDataUrl,
+  normalizeImage,
+  NormalizedImage,
+  THUMBNAIL_MAX_SIDE,
+  THUMBNAIL_QUALITY,
+} from '../common/image.util';
+import {
+  formatItem,
+  hydrateImageUrls,
+  ITEM_LIGHT_SELECT,
+  LightItem,
+} from './item-format';
 import {
   CreateItemDto,
   CreateItemManualDto,
@@ -16,89 +34,72 @@ import {
   BorrowItemDto,
 } from './dto/item.dto';
 
+export const UNIDENTIFIED_ITEM_NAME = 'Artículo sin identificar';
+const SEARCH_LIMIT = 100;
+const MAX_SEARCH_TERMS = 8;
+const ITEM_REF_SELECT = { id: true, containerId: true } satisfies Prisma.ItemSelect;
+
 @Injectable()
 export class ItemsService {
   private readonly logger = new Logger(ItemsService.name);
+  private readonly cloudinaryEnabled: boolean;
 
   constructor(
     private prisma: PrismaService,
     private visionService: VisionService,
     private configService: ConfigService,
+    private access: ContainerAccessService,
   ) {
-    // Configure Cloudinary
-    cloudinary.config({
-      cloud_name: this.configService.get('CLOUDINARY_CLOUD_NAME'),
-      api_key: this.configService.get('CLOUDINARY_API_KEY'),
-      api_secret: this.configService.get('CLOUDINARY_API_SECRET'),
-    });
+    const cloudName = this.configService.get<string>('CLOUDINARY_CLOUD_NAME');
+    const apiKey = this.configService.get<string>('CLOUDINARY_API_KEY');
+    const apiSecret = this.configService.get<string>('CLOUDINARY_API_SECRET');
+    this.cloudinaryEnabled = Boolean(cloudName && apiKey && apiSecret);
+    if (this.cloudinaryEnabled) {
+      cloudinary.config({
+        cloud_name: cloudName,
+        api_key: apiKey,
+        api_secret: apiSecret,
+      });
+    }
   }
 
   async create(userId: string, dto: CreateItemDto) {
-    // Verify container belongs to user
-    const container = await this.prisma.container.findUnique({
-      where: { id: dto.containerId },
-    });
+    await this.access.assertWrite(userId, dto.containerId);
 
-    if (!container) {
-      throw new NotFoundException('Container not found');
-    }
+    const image = await this.normalizeOrThrow(dto.imageBase64);
+    // Ninguna de las dos lanza (ambas degradan a null / base64) y son independientes.
+    const [analysis, stored] = await Promise.all([
+      this.visionService.analyzeImage(image.base64, image.mime),
+      this.storeImage(image),
+    ]);
 
-    if (container.userId !== userId) {
-      throw new ForbiddenException('Not authorized to add items to this container');
-    }
-
-    // Analyze image with Claude Vision
-    const analysis = await this.visionService.analyzeImage(dto.imageBase64);
-
-    // Upload image to Cloudinary
-    let imageUrl: string;
-    let thumbnailUrl: string | null = null;
-
-    try {
-      const cloudinaryResult = await this.uploadToCloudinary(dto.imageBase64);
-      imageUrl = cloudinaryResult.secure_url;
-      thumbnailUrl = cloudinaryResult.eager?.[0]?.secure_url || null;
-      this.logger.log(`Image uploaded to Cloudinary: ${imageUrl}`);
-    } catch (error) {
-      this.logger.error('Failed to upload to Cloudinary, falling back to base64', error);
-      // Fallback to base64 if Cloudinary fails
-      imageUrl = `data:image/jpeg;base64,${dto.imageBase64}`;
-    }
-
-    // Create item with AI analysis (or manual overrides if provided)
     const item = await this.prisma.item.create({
       data: {
-        name: dto.name || analysis.name,
-        description: dto.description || analysis.description,
-        category: dto.category || analysis.category,
-        imageUrl: imageUrl,
-        thumbnailUrl: thumbnailUrl,
-        aiTags: analysis.tags,
-        aiConfidence: analysis.confidence,
+        name: dto.name || analysis?.name || UNIDENTIFIED_ITEM_NAME,
+        description: dto.description || analysis?.description || null,
+        category: dto.category || analysis?.category || null,
+        imageUrl: stored.imageUrl,
+        thumbnailUrl: stored.thumbnailUrl,
+        aiTags: analysis?.tags ?? [],
+        aiConfidence: analysis ? analysis.confidence : null,
         containerId: dto.containerId,
       },
-      include: {
-        container: {
-          select: { name: true, location: true },
-        },
-      },
+      select: ITEM_LIGHT_SELECT,
     });
 
-    return this.formatItem(item);
+    return formatItem({ ...item, imageUrl: stored.imageUrl });
   }
 
   async createManual(userId: string, dto: CreateItemManualDto) {
-    // Verify container belongs to user
-    const container = await this.prisma.container.findUnique({
-      where: { id: dto.containerId },
-    });
+    await this.access.assertWrite(userId, dto.containerId);
 
-    if (!container) {
-      throw new NotFoundException('Container not found');
-    }
-
-    if (container.userId !== userId) {
-      throw new ForbiddenException('Not authorized');
+    let imageUrl = dto.imageUrl;
+    let thumbnailUrl: string | null = null;
+    if (isDataUrl(imageUrl)) {
+      const image = await this.normalizeOrThrow(imageUrl);
+      const stored = await this.storeImage(image);
+      imageUrl = stored.imageUrl;
+      thumbnailUrl = stored.thumbnailUrl;
     }
 
     const item = await this.prisma.item.create({
@@ -106,121 +107,80 @@ export class ItemsService {
         name: dto.name,
         description: dto.description,
         category: dto.category,
-        imageUrl: dto.imageUrl,
-        aiTags: dto.tags || [],
+        imageUrl,
+        thumbnailUrl,
+        aiTags: normalizeTags(dto.tags),
         aiConfidence: null,
         containerId: dto.containerId,
       },
-      include: {
-        container: {
-          select: { name: true, location: true },
-        },
-      },
+      select: ITEM_LIGHT_SELECT,
     });
 
-    return this.formatItem(item);
+    return formatItem({ ...item, imageUrl });
   }
 
   async findByContainer(userId: string, containerId: string) {
-    const container = await this.prisma.container.findUnique({
-      where: { id: containerId },
-    });
-
-    if (!container) {
-      throw new NotFoundException('Container not found');
-    }
-
-    if (container.userId !== userId) {
-      throw new ForbiddenException('Not authorized');
-    }
-
+    await this.access.assertRead(userId, containerId);
     const items = await this.prisma.item.findMany({
       where: { containerId },
-      include: {
-        container: {
-          select: { name: true, location: true },
-        },
-      },
+      select: ITEM_LIGHT_SELECT,
       orderBy: { createdAt: 'desc' },
     });
-
-    return items.map((item) => this.formatItem(item));
+    return this.formatList(items);
   }
 
   async search(userId: string, dto: SearchItemsDto) {
-    const searchTerms = dto.query.toLowerCase().split(' ');
+    const terms = [
+      ...new Set(dto.query.toLowerCase().split(/\s+/).filter(Boolean)),
+    ].slice(0, MAX_SEARCH_TERMS);
+    if (terms.length === 0) return [];
 
-    // Get user's containers first
-    const userContainers = await this.prisma.container.findMany({
-      where: { userId },
-      select: { id: true },
-    });
+    const containerWhere = this.access.readableWhere(userId);
 
-    const containerIds = userContainers.map((c) => c.id);
+    // Tags insensibles a mayúsculas (Prisma `has` distingue mayúsculas).
+    const tagMatches = await Promise.all(
+      terms.map((term) => this.itemIdsWithTag(userId, term)),
+    );
 
-    // Search items
     const items = await this.prisma.item.findMany({
       where: {
-        containerId: { in: containerIds },
-        AND: searchTerms.map((term) => ({
+        container: containerWhere,
+        AND: terms.map((term, i) => ({
           OR: [
             { name: { contains: term, mode: 'insensitive' as const } },
             { description: { contains: term, mode: 'insensitive' as const } },
             { category: { contains: term, mode: 'insensitive' as const } },
-            { aiTags: { has: term } },
+            { id: { in: tagMatches[i] } },
           ],
         })),
-        ...(dto.category && { category: dto.category }),
+        ...(dto.category && {
+          category: { equals: dto.category, mode: 'insensitive' as const },
+        }),
       },
-      include: {
-        container: {
-          select: { name: true, location: true },
-        },
-      },
+      select: ITEM_LIGHT_SELECT,
       orderBy: { createdAt: 'desc' },
+      take: SEARCH_LIMIT,
     });
 
-    return items.map((item) => this.formatItem(item));
+    return this.formatList(items);
   }
 
   async findOne(userId: string, id: string) {
-    const item = await this.prisma.item.findUnique({
-      where: { id },
-      include: {
-        container: {
-          select: { name: true, location: true, userId: true },
-        },
-      },
+    const item = await this.findItemOrThrow(id, {
+      ...ITEM_LIGHT_SELECT,
+      imageUrl: true,
     });
+    await this.access.assertRead(userId, item.containerId);
 
-    if (!item) {
-      throw new NotFoundException('Item not found');
-    }
-
-    if (item.container.userId !== userId) {
-      throw new ForbiddenException('Not authorized');
-    }
-
-    return this.formatItem(item);
+    const imageUrl = isDataUrl(item.imageUrl)
+      ? cleanStoredDataUrl(item.imageUrl)
+      : item.imageUrl;
+    return formatItem({ ...item, imageUrl }, { full: true });
   }
 
   async update(userId: string, id: string, dto: UpdateItemDto) {
-    const item = await this.prisma.item.findUnique({
-      where: { id },
-      include: {
-        container: {
-          select: { userId: true },
-        },
-      },
-    });
-
-    if (!item) {
-      throw new NotFoundException('Item not found');
-    }
-
-    if (item.container.userId !== userId) {
-      throw new ForbiddenException('Not authorized');
-    }
+    const item = await this.findItemOrThrow(id);
+    await this.access.assertWrite(userId, item.containerId);
 
     const updated = await this.prisma.item.update({
       where: { id },
@@ -228,101 +188,58 @@ export class ItemsService {
         name: dto.name,
         description: dto.description,
         category: dto.category,
-        aiTags: dto.aiTags,
+        aiTags: dto.aiTags ? normalizeTags(dto.aiTags) : undefined,
       },
-      include: {
-        container: {
-          select: { name: true, location: true },
-        },
-      },
+      select: ITEM_LIGHT_SELECT,
     });
-
-    return this.formatItem(updated);
+    return this.formatOne(updated);
   }
 
   async remove(userId: string, id: string) {
-    const item = await this.prisma.item.findUnique({
-      where: { id },
-      include: {
-        container: {
-          select: { userId: true },
-        },
-      },
+    const item = await this.findItemOrThrow(id, {
+      id: true,
+      containerId: true,
+      imageUrl: true,
     });
+    await this.access.assertWrite(userId, item.containerId);
 
-    if (!item) {
-      throw new NotFoundException('Item not found');
-    }
-
-    if (item.container.userId !== userId) {
-      throw new ForbiddenException('Not authorized');
-    }
-
-    // Delete from Cloudinary if possible
-    try {
-      const publicId = this.extractPublicId(item.imageUrl);
-      if (publicId) {
-        await cloudinary.uploader.destroy(publicId);
+    if (this.cloudinaryEnabled && item.imageUrl.includes('res.cloudinary.com')) {
+      try {
+        const publicId = this.extractPublicId(item.imageUrl);
+        if (publicId) await cloudinary.uploader.destroy(publicId);
+      } catch (error) {
+        this.logger.warn(
+          `No se pudo borrar la imagen de Cloudinary: ${errorMessage(error)}`,
+        );
       }
-    } catch (error) {
-      this.logger.warn('Failed to delete image from Cloudinary', error);
     }
 
     await this.prisma.item.delete({ where: { id } });
-
-    return { message: 'Item deleted successfully' };
+    return { message: 'Artículo eliminado' };
   }
 
   async moveToContainer(userId: string, itemId: string, newContainerId: string) {
-    const item = await this.prisma.item.findUnique({
-      where: { id: itemId },
-      include: {
-        container: { select: { userId: true } },
-      },
-    });
-
-    if (!item) {
-      throw new NotFoundException('Item not found');
+    const item = await this.findItemOrThrow(itemId);
+    const checks = [this.access.assertWrite(userId, item.containerId)];
+    if (newContainerId !== item.containerId) {
+      checks.push(this.access.assertWrite(userId, newContainerId));
     }
-
-    if (item.container.userId !== userId) {
-      throw new ForbiddenException('Not authorized');
-    }
-
-    const newContainer = await this.prisma.container.findUnique({
-      where: { id: newContainerId },
-    });
-
-    if (!newContainer || newContainer.userId !== userId) {
-      throw new ForbiddenException('Target container not found or not authorized');
+    // En paralelo, pero el error de la caja origen manda (mismo orden que antes).
+    for (const result of await Promise.allSettled(checks)) {
+      if (result.status === 'rejected') throw result.reason;
     }
 
     const updated = await this.prisma.item.update({
       where: { id: itemId },
       data: { containerId: newContainerId },
-      include: {
-        container: { select: { name: true, location: true } },
-      },
+      select: ITEM_LIGHT_SELECT,
     });
-
-    return this.formatItem(updated);
+    return this.formatOne(updated);
   }
 
   async borrowItem(userId: string, itemId: string, dto: BorrowItemDto) {
-    const item = await this.prisma.item.findUnique({
-      where: { id: itemId },
-      include: {
-        container: { select: { userId: true } },
-      },
-    });
-
-    if (!item) {
-      throw new NotFoundException('Item not found');
-    }
-
-    if (item.container.userId !== userId) {
-      throw new ForbiddenException('Not authorized');
-    }
+    const item = await this.findItemOrThrow(itemId);
+    await this.access.assertWrite(userId, item.containerId);
 
     const updated = await this.prisma.item.update({
       where: { id: itemId },
@@ -332,46 +249,124 @@ export class ItemsService {
         borrowedAt: dto.isBorrowed ? new Date() : null,
         borrowedNote: dto.isBorrowed ? dto.borrowedNote : null,
       },
-      include: {
-        container: { select: { name: true, location: true } },
-      },
+      select: ITEM_LIGHT_SELECT,
     });
-
-    return this.formatItem(updated);
+    return this.formatOne(updated);
   }
 
   async findBorrowed(userId: string) {
-    const userContainers = await this.prisma.container.findMany({
-      where: { userId },
-      select: { id: true },
-    });
-
-    const containerIds = userContainers.map((c) => c.id);
-
     const items = await this.prisma.item.findMany({
       where: {
-        containerId: { in: containerIds },
+        container: this.access.readableWhere(userId),
         isBorrowed: true,
       },
-      include: {
-        container: { select: { name: true, location: true } },
-      },
+      select: ITEM_LIGHT_SELECT,
       orderBy: { borrowedAt: 'desc' },
     });
-
-    return items.map((item) => this.formatItem(item));
+    return this.formatList(items);
   }
 
-  private async uploadToCloudinary(base64Image: string): Promise<any> {
+  // ---------------------------------------------------------------------------
+
+  private async formatList(items: LightItem[]) {
+    const hydrated = await hydrateImageUrls(this.prisma, items);
+    return hydrated.map((i) => formatItem(i));
+  }
+
+  private async formatOne(item: LightItem) {
+    const [hydrated] = await hydrateImageUrls(this.prisma, [item]);
+    return formatItem(hydrated);
+  }
+
+  private async findItemOrThrow<S extends Prisma.ItemSelect = typeof ITEM_REF_SELECT>(
+    id: string,
+    select: S = ITEM_REF_SELECT as S,
+  ): Promise<Prisma.ItemGetPayload<{ select: S }>> {
+    const item = await this.prisma.item.findUnique({ where: { id }, select });
+    if (!item) throw new NotFoundException('Artículo no encontrado');
+    return item as Prisma.ItemGetPayload<{ select: S }>;
+  }
+
+  private async itemIdsWithTag(userId: string, term: string): Promise<string[]> {
+    const rows = await this.prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT i."id"
+      FROM "Item" i
+      JOIN "Container" c ON c."id" = i."containerId"
+      WHERE ${this.access.readableSql(userId, 'c')}
+      AND EXISTS (
+        SELECT 1 FROM unnest(i."aiTags") AS t(tag)
+        WHERE position(${term} IN lower(t.tag)) > 0
+      )
+      LIMIT 500
+    `);
+    return rows.map((r) => r.id);
+  }
+
+  private async normalizeOrThrow(input: string): Promise<NormalizedImage> {
+    try {
+      return await normalizeImage(input);
+    } catch (error) {
+      if (error instanceof InvalidImageError) {
+        throw new BadRequestException(error.message);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Con Cloudinary (las 3 variables): sube y usa la miniatura eager.
+   * Sin Cloudinary o si falla: data URL limpio + miniatura con sharp.
+   */
+  private async storeImage(
+    image: NormalizedImage,
+  ): Promise<{ imageUrl: string; thumbnailUrl: string | null }> {
+    if (this.cloudinaryEnabled) {
+      try {
+        const result = await this.uploadToCloudinary(image.dataUrl);
+        const eager = result.eager?.[0]?.secure_url as string | undefined;
+        return {
+          imageUrl: result.secure_url,
+          thumbnailUrl: eager ?? (await this.safeThumbnail(image.buffer)),
+        };
+      } catch (error) {
+        this.logger.error(
+          `Falló la subida a Cloudinary, se guarda en base64: ${errorMessage(error)}`,
+        );
+      }
+    }
+    return {
+      imageUrl: image.dataUrl,
+      thumbnailUrl: await this.safeThumbnail(image.buffer),
+    };
+  }
+
+  private async safeThumbnail(buffer: Buffer): Promise<string | null> {
+    try {
+      return await makeThumbnailDataUrl(buffer);
+    } catch (error) {
+      this.logger.warn(`No se pudo generar la miniatura: ${errorMessage(error)}`);
+      return null;
+    }
+  }
+
+  private uploadToCloudinary(dataUrl: string): Promise<UploadApiResponse> {
     return new Promise((resolve, reject) => {
       cloudinary.uploader.upload(
-        `data:image/jpeg;base64,${base64Image}`,
+        dataUrl,
         {
           folder: 'boxfinder',
-          eager: [{ width: 200, height: 200, crop: 'thumb' }],
+          eager: [
+            {
+              width: THUMBNAIL_MAX_SIDE,
+              height: THUMBNAIL_MAX_SIDE,
+              crop: 'limit',
+              quality: THUMBNAIL_QUALITY,
+              format: 'jpg',
+            },
+          ],
         },
         (error, result) => {
-          if (error) reject(error);
+          if (error || !result) reject(error ?? new Error('Sin respuesta'));
           else resolve(result);
         },
       );
@@ -379,35 +374,20 @@ export class ItemsService {
   }
 
   private extractPublicId(url: string): string | null {
-    try {
-      const parts = url.split('/');
-      const filename = parts[parts.length - 1];
-      const folder = parts[parts.length - 2];
-      return `${folder}/${filename.split('.')[0]}`;
-    } catch {
-      return null;
-    }
+    const parts = url.split('/');
+    if (parts.length < 2) return null;
+    const filename = parts[parts.length - 1];
+    const folder = parts[parts.length - 2];
+    return `${folder}/${filename.split('.')[0]}`;
   }
+}
 
-  private formatItem(item: any) {
-    return {
-      id: item.id,
-      name: item.name,
-      description: item.description,
-      category: item.category,
-      imageUrl: item.imageUrl,
-      thumbnailUrl: item.thumbnailUrl,
-      aiTags: item.aiTags,
-      aiConfidence: item.aiConfidence,
-      containerId: item.containerId,
-      containerName: item.container?.name,
-      containerLocation: item.container?.location,
-      isBorrowed: item.isBorrowed,
-      borrowedTo: item.borrowedTo,
-      borrowedAt: item.borrowedAt,
-      borrowedNote: item.borrowedNote,
-      createdAt: item.createdAt,
-      updatedAt: item.updatedAt,
-    };
-  }
+function normalizeTags(tags?: string[]): string[] {
+  return [
+    ...new Set((tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)),
+  ];
+}
+
+function errorMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 300);
 }

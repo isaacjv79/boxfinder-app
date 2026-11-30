@@ -1,36 +1,56 @@
 import {
+  ConflictException,
   Injectable,
   NotFoundException,
-  ForbiddenException,
-  BadRequestException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { ContainerAccessService } from '../access/container-access.service';
+import { MAX_HIERARCHY_DEPTH } from '../access/access.util';
+import { isUuid, normalizeQrCode } from '../common/qr.util';
+import {
+  formatItem,
+  hydrateImageUrls,
+  ITEM_LIGHT_SELECT,
+} from '../items/item-format';
 import { CreateContainerDto, UpdateContainerDto } from './dto/container.dto';
+
+const CONTAINER_SUMMARY_INCLUDE = {
+  _count: { select: { items: true } },
+  parent: { select: { id: true, name: true } },
+  team: { select: { id: true, name: true } },
+} satisfies Prisma.ContainerInclude;
+
+type ContainerSummary = Prisma.ContainerGetPayload<{
+  include: typeof CONTAINER_SUMMARY_INCLUDE;
+}>;
 
 @Injectable()
 export class ContainersService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private access: ContainerAccessService,
+  ) {}
 
   async create(userId: string, dto: CreateContainerDto) {
-    const location = `${dto.column}${dto.row}`;
+    const column = dto.column.toUpperCase();
+    const location = `${column}${dto.row}`;
 
-    // Validate parent container if provided
     if (dto.parentId) {
-      const parent = await this.prisma.container.findUnique({
-        where: { id: dto.parentId },
-      });
-      if (!parent || parent.userId !== userId) {
-        throw new BadRequestException('Parent container not found or not authorized');
-      }
+      await this.access.assertValidParent(userId, dto.parentId);
     }
-
-    // Validate team if provided
     if (dto.teamId) {
-      const teamMember = await this.prisma.teamMember.findFirst({
-        where: { teamId: dto.teamId, userId },
+      await this.access.assertTeamMember(userId, dto.teamId);
+    }
+    if (dto.qrCode) {
+      const taken = await this.prisma.container.findUnique({
+        where: { qrCode: dto.qrCode },
+        select: { id: true },
       });
-      if (!teamMember) {
-        throw new ForbiddenException('Not a member of this team');
+      if (taken) {
+        throw new ConflictException(
+          'Ese código QR ya está vinculado a otra caja',
+        );
       }
     }
 
@@ -39,195 +59,99 @@ export class ContainersService {
         name: dto.name,
         location,
         row: dto.row,
-        column: dto.column.toUpperCase(),
+        column,
         description: dto.description,
         color: dto.color,
         userId,
-        parentId: dto.parentId,
-        teamId: dto.teamId,
+        parentId: dto.parentId || undefined,
+        teamId: dto.teamId || undefined,
+        ...(dto.qrCode && { qrCode: dto.qrCode }),
       },
-      include: {
-        _count: { select: { items: true } },
-        parent: { select: { id: true, name: true } },
-        team: { select: { id: true, name: true } },
-      },
+      include: CONTAINER_SUMMARY_INCLUDE,
     });
 
     return this.formatContainer(container);
   }
 
   async findAll(userId: string) {
-    // Get user's team memberships
-    const teamMemberships = await this.prisma.teamMember.findMany({
-      where: { userId },
-      select: { teamId: true },
-    });
-    const teamIds = teamMemberships.map((m) => m.teamId);
-
     const containers = await this.prisma.container.findMany({
-      where: {
-        OR: [
-          { userId },
-          { teamId: { in: teamIds } },
-        ],
-      },
-      include: {
-        _count: { select: { items: true } },
-        parent: { select: { id: true, name: true } },
-        team: { select: { id: true, name: true } },
-        children: { select: { id: true, name: true } },
-      },
+      where: this.access.readableWhere(userId),
+      include: CONTAINER_SUMMARY_INCLUDE,
       orderBy: [{ column: 'asc' }, { row: 'asc' }],
     });
-
     return containers.map((c) => this.formatContainer(c));
   }
 
   async findOne(userId: string, id: string) {
     const container = await this.prisma.container.findUnique({
       where: { id },
-      include: {
-        items: {
-          orderBy: { createdAt: 'desc' },
-        },
-        _count: { select: { items: true } },
-        parent: { select: { id: true, name: true } },
-        team: { select: { id: true, name: true } },
-        children: { select: { id: true, name: true, location: true } },
-      },
+      include: CONTAINER_SUMMARY_INCLUDE,
     });
-
-    if (!container) {
-      throw new NotFoundException('Container not found');
-    }
-
-    // Check access: owner, or team member
-    const hasAccess = await this.checkContainerAccess(userId, container);
-    if (!hasAccess) {
-      throw new ForbiddenException('Not authorized to access this container');
-    }
-
-    const path = await this.buildContainerPath(container.id);
-
-    return {
-      ...this.formatContainer(container),
-      items: container.items,
-      children: container.children,
-      path,
-    };
+    if (!container) throw new NotFoundException('Caja no encontrada');
+    await this.access.assertReadable(userId, container);
+    return this.buildDetail(userId, container);
   }
 
-  async findByQrCode(userId: string, qrCode: string) {
-    const container = await this.prisma.container.findUnique({
-      where: { qrCode },
-      include: {
-        items: {
-          orderBy: { createdAt: 'desc' },
-        },
-        _count: { select: { items: true } },
-        parent: { select: { id: true, name: true } },
-        team: { select: { id: true, name: true } },
-      },
-    });
-
-    if (!container) {
-      throw new NotFoundException('Container not found');
-    }
-
-    const hasAccess = await this.checkContainerAccess(userId, container);
-    if (!hasAccess) {
-      throw new ForbiddenException('Not authorized to access this container');
-    }
-
-    const path = await this.buildContainerPath(container.id);
-
-    return {
-      ...this.formatContainer(container),
-      items: container.items,
-      path,
-    };
-  }
-
-  private async checkContainerAccess(userId: string, container: any): Promise<boolean> {
-    if (container.userId === userId) return true;
-
-    if (container.teamId) {
-      const membership = await this.prisma.teamMember.findFirst({
-        where: { teamId: container.teamId, userId },
+  async findByQrCode(userId: string, rawCode: string) {
+    const code = normalizeQrCode(rawCode);
+    let container: ContainerSummary | null = code
+      ? await this.prisma.container.findUnique({
+          where: { qrCode: code },
+          include: CONTAINER_SUMMARY_INCLUDE,
+        })
+      : null;
+    if (!container && isUuid(code)) {
+      container = await this.prisma.container.findUnique({
+        where: { id: code },
+        include: CONTAINER_SUMMARY_INCLUDE,
       });
-      if (membership) return true;
     }
+    if (!container) throw new NotFoundException('Caja no encontrada');
 
-    return false;
-  }
-
-  private async buildContainerPath(containerId: string): Promise<string> {
-    const parts: string[] = [];
-    let currentId: string | null = containerId;
-
-    while (currentId) {
-      const container = await this.prisma.container.findUnique({
-        where: { id: currentId },
-        select: { name: true, parentId: true },
-      });
-
-      if (!container) break;
-
-      parts.unshift(container.name);
-      currentId = container.parentId;
-    }
-
-    return parts.join(' > ');
+    await this.access.assertReadable(userId, container);
+    return this.buildDetail(userId, container);
   }
 
   async update(userId: string, id: string, dto: UpdateContainerDto) {
-    const container = await this.prisma.container.findUnique({
-      where: { id },
-    });
+    const container = await this.access.assertWrite(userId, id);
 
-    if (!container) {
-      throw new NotFoundException('Container not found');
+    const newParentId =
+      dto.parentId === undefined ? undefined : dto.parentId || null;
+    const newTeamId = dto.teamId === undefined ? undefined : dto.teamId || null;
+    const parentChanges =
+      newParentId !== undefined && newParentId !== container.parentId;
+    const teamChanges = newTeamId !== undefined && newTeamId !== container.teamId;
+
+    if (parentChanges || teamChanges) {
+      this.access.assertOwner(
+        userId,
+        container,
+        'Solo el dueño de la caja puede cambiar su equipo o su caja padre',
+      );
     }
-
-    const hasAccess = await this.checkContainerAccess(userId, container);
-    if (!hasAccess) {
-      throw new ForbiddenException('Not authorized to update this container');
+    if (parentChanges && newParentId) {
+      await this.access.assertValidParent(userId, newParentId, id);
     }
-
-    // Validate new parent if provided
-    if (dto.parentId) {
-      if (dto.parentId === id) {
-        throw new BadRequestException('Container cannot be its own parent');
-      }
-      const parent = await this.prisma.container.findUnique({
-        where: { id: dto.parentId },
-      });
-      if (!parent) {
-        throw new BadRequestException('Parent container not found');
-      }
+    if (teamChanges && newTeamId) {
+      await this.access.assertTeamMember(userId, newTeamId);
     }
 
     const column = dto.column?.toUpperCase() || container.column;
     const row = dto.row || container.row;
-    const location = `${column}${row}`;
 
     const updated = await this.prisma.container.update({
       where: { id },
       data: {
         name: dto.name,
-        location,
+        location: `${column}${row}`,
         row,
         column,
         description: dto.description,
         color: dto.color,
-        parentId: dto.parentId,
-        teamId: dto.teamId,
+        ...(parentChanges && { parentId: newParentId }),
+        ...(teamChanges && { teamId: newTeamId }),
       },
-      include: {
-        _count: { select: { items: true } },
-        parent: { select: { id: true, name: true } },
-        team: { select: { id: true, name: true } },
-      },
+      include: CONTAINER_SUMMARY_INCLUDE,
     });
 
     return this.formatContainer(updated);
@@ -236,50 +160,79 @@ export class ContainersService {
   async remove(userId: string, id: string) {
     const container = await this.prisma.container.findUnique({
       where: { id },
+      select: { userId: true, teamId: true },
     });
-
-    if (!container) {
-      throw new NotFoundException('Container not found');
-    }
-
-    // Only owner can delete
-    if (container.userId !== userId) {
-      throw new ForbiddenException('Not authorized to delete this container');
-    }
+    if (!container) throw new NotFoundException('Caja no encontrada');
+    this.access.assertOwner(
+      userId,
+      container,
+      'Solo el dueño puede eliminar esta caja',
+    );
 
     await this.prisma.container.delete({ where: { id } });
-
-    return { message: 'Container deleted successfully' };
+    return { message: 'Caja eliminada' };
   }
 
   async getChildren(userId: string, parentId: string) {
-    const parent = await this.prisma.container.findUnique({
-      where: { id: parentId },
-    });
-
-    if (!parent) {
-      throw new NotFoundException('Parent container not found');
-    }
-
-    const hasAccess = await this.checkContainerAccess(userId, parent);
-    if (!hasAccess) {
-      throw new ForbiddenException('Not authorized');
-    }
-
+    await this.access.assertRead(userId, parentId);
     const children = await this.prisma.container.findMany({
-      where: { parentId },
-      include: {
-        _count: { select: { items: true } },
-        parent: { select: { id: true, name: true } },
-        team: { select: { id: true, name: true } },
-      },
+      where: { AND: [{ parentId }, this.access.readableWhere(userId)] },
+      include: CONTAINER_SUMMARY_INCLUDE,
       orderBy: [{ column: 'asc' }, { row: 'asc' }],
     });
-
     return children.map((c) => this.formatContainer(c));
   }
 
-  private formatContainer(container: any) {
+  // ---------------------------------------------------------------------------
+
+  /** Detalle común de GET /containers/:id y GET /containers/qr/:code. */
+  private async buildDetail(userId: string, container: ContainerSummary) {
+    const [items, children, path] = await Promise.all([
+      this.prisma.item.findMany({
+        where: { containerId: container.id },
+        select: ITEM_LIGHT_SELECT,
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.container.findMany({
+        where: {
+          AND: [{ parentId: container.id }, this.access.readableWhere(userId)],
+        },
+        select: { id: true, name: true, location: true },
+        orderBy: [{ column: 'asc' }, { row: 'asc' }],
+      }),
+      this.buildContainerPath(container.id),
+    ]);
+
+    const hydrated = await hydrateImageUrls(this.prisma, items);
+    return {
+      ...this.formatContainer(container),
+      items: hydrated.map((i) => formatItem(i)),
+      children,
+      path,
+    };
+  }
+
+  private async buildContainerPath(containerId: string): Promise<string> {
+    const parts: string[] = [];
+    const seen = new Set<string>();
+    let currentId: string | null = containerId;
+
+    while (currentId && !seen.has(currentId) && parts.length < MAX_HIERARCHY_DEPTH) {
+      seen.add(currentId);
+      const row: { name: string; parentId: string | null } | null =
+        await this.prisma.container.findUnique({
+          where: { id: currentId },
+          select: { name: true, parentId: true },
+        });
+      if (!row) break;
+      parts.unshift(row.name);
+      currentId = row.parentId;
+    }
+
+    return parts.join(' > ');
+  }
+
+  private formatContainer(container: ContainerSummary) {
     return {
       id: container.id,
       name: container.name,

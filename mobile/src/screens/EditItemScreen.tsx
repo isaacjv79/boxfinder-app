@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useState, useEffect} from 'react';
 import {
   View,
   Text,
@@ -17,6 +17,8 @@ import {useRoute, useNavigation, RouteProp} from '@react-navigation/native';
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {RootStackParamList, UpdateItemDto} from '../types';
 import {api} from '../services/api';
+import {describeApiError} from '../services/errors';
+import {HIT_SLOP} from '../components/hitSlop';
 
 type RouteProps = RouteProp<RootStackParamList, 'EditItem'>;
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
@@ -35,6 +37,15 @@ const CATEGORIES = [
   'otro',
 ];
 
+// Etiqueta visible; el valor guardado no cambia.
+const CATEGORY_LABELS: Record<string, string> = {
+  decoracion: 'decoración',
+  electronica: 'electrónica',
+  jardin: 'jardín',
+};
+
+const normalize = (value: string | null | undefined) => (value ?? '').trim();
+
 export const EditItemScreen: React.FC = () => {
   const route = useRoute<RouteProps>();
   const navigation = useNavigation<NavigationProp>();
@@ -52,6 +63,37 @@ export const EditItemScreen: React.FC = () => {
   const [borrowedTo, setBorrowedTo] = useState(item.borrowedTo || '');
   const [borrowedNote, setBorrowedNote] = useState(item.borrowedNote || '');
 
+  // La lista trae la miniatura; la foto completa solo con GET /items/:id.
+  const [imageUri, setImageUri] = useState(item.thumbnailUrl || item.imageUrl || '');
+  const [loadingImage, setLoadingImage] = useState(false);
+
+  useEffect(() => {
+    const needsFull = item.hasFullImage || !(item.imageUrl || item.thumbnailUrl);
+    if (!needsFull) {
+      return;
+    }
+    let cancelled = false;
+    setLoadingImage(true);
+    api
+      .getItem(item.id)
+      .then(full => {
+        if (!cancelled && full.imageUrl) {
+          setImageUri(full.imageUrl);
+        }
+      })
+      .catch(() => {
+        // Sin conexión: se queda la miniatura.
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingImage(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [item.id, item.hasFullImage, item.imageUrl, item.thumbnailUrl]);
+
   const handleSave = async () => {
     if (!name.trim()) {
       Alert.alert('Error', 'El nombre es requerido');
@@ -59,7 +101,7 @@ export const EditItemScreen: React.FC = () => {
     }
 
     if (isBorrowed && !borrowedTo.trim()) {
-      Alert.alert('Error', 'Indica a quien se presto el articulo');
+      Alert.alert('Error', 'Indica a quién se prestó el artículo');
       return;
     }
 
@@ -74,20 +116,33 @@ export const EditItemScreen: React.FC = () => {
       };
       await api.updateItem(item.id, updateData);
 
-      // Update borrowed status if changed
-      if (isBorrowed !== item.isBorrowed || borrowedTo !== item.borrowedTo) {
-        await api.borrowItem(item.id, {
-          isBorrowed,
-          borrowedTo: isBorrowed ? borrowedTo.trim() : undefined,
-          borrowedNote: isBorrowed ? borrowedNote.trim() : undefined,
-        });
+      // Préstamo: solo si cambió algo ('' y null cuentan igual)
+      const wasBorrowed = !!item.isBorrowed;
+      if (isBorrowed) {
+        const loanChanged =
+          !wasBorrowed ||
+          normalize(borrowedTo) !== normalize(item.borrowedTo) ||
+          normalize(borrowedNote) !== normalize(item.borrowedNote);
+        if (loanChanged) {
+          await api.borrowItem(item.id, {
+            isBorrowed: true,
+            borrowedTo: normalize(borrowedTo),
+            // '' borra la nota; undefined la dejaría igual en el servidor.
+            borrowedNote: normalize(borrowedNote),
+          });
+        }
+      } else if (wasBorrowed) {
+        await api.returnItem(item.id);
       }
 
-      Alert.alert('Exito', 'Articulo actualizado', [
+      Alert.alert('Listo', 'Artículo actualizado', [
         {text: 'OK', onPress: () => navigation.goBack()},
       ]);
     } catch (error) {
-      Alert.alert('Error', 'No se pudo actualizar el articulo');
+      Alert.alert(
+        'No se pudo actualizar el artículo',
+        describeApiError(error).message,
+      );
     } finally {
       setSaving(false);
     }
@@ -113,14 +168,19 @@ export const EditItemScreen: React.FC = () => {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => navigation.goBack()}>
+          onPress={() => navigation.goBack()}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel="Volver">
           <Text style={styles.backButtonText}>{'<'}</Text>
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>Editar Articulo</Text>
+        <Text style={styles.headerTitle}>Editar artículo</Text>
         <TouchableOpacity
           style={[styles.saveButton, saving && styles.saveButtonDisabled]}
           onPress={handleSave}
-          disabled={saving}>
+          disabled={saving}
+          accessibilityRole="button"
+          accessibilityLabel="Guardar">
           {saving ? (
             <ActivityIndicator size="small" color="#fff" />
           ) : (
@@ -132,11 +192,19 @@ export const EditItemScreen: React.FC = () => {
       <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
         {/* Item Image */}
         <View style={styles.imageContainer}>
-          <Image
-            source={{uri: item.thumbnailUrl || item.imageUrl}}
-            style={styles.itemImage}
-          />
-          {item.aiConfidence && (
+          {imageUri ? (
+            <Image source={{uri: imageUri}} style={styles.itemImage} />
+          ) : (
+            <View style={[styles.itemImage, styles.imagePlaceholder]}>
+              {!loadingImage && <Text style={styles.placeholderIcon}>📷</Text>}
+            </View>
+          )}
+          {loadingImage && (
+            <View style={styles.imageLoading}>
+              <ActivityIndicator color="#fff" />
+            </View>
+          )}
+          {item.aiConfidence != null && item.aiConfidence > 0 && (
             <View style={styles.confidenceBadge}>
               <Text style={styles.confidenceText}>
                 IA: {Math.round(item.aiConfidence * 100)}%
@@ -152,19 +220,19 @@ export const EditItemScreen: React.FC = () => {
             style={styles.input}
             value={name}
             onChangeText={setName}
-            placeholder="Nombre del articulo"
+            placeholder="Nombre del artículo"
             placeholderTextColor="#666"
           />
         </View>
 
         {/* Description Input */}
         <View style={styles.inputGroup}>
-          <Text style={styles.label}>Descripcion</Text>
+          <Text style={styles.label}>Descripción</Text>
           <TextInput
             style={[styles.input, styles.textArea]}
             value={description}
             onChangeText={setDescription}
-            placeholder="Descripcion del articulo"
+            placeholder="Descripción del artículo"
             placeholderTextColor="#666"
             multiline
             numberOfLines={3}
@@ -173,7 +241,7 @@ export const EditItemScreen: React.FC = () => {
 
         {/* Category Selector */}
         <View style={styles.inputGroup}>
-          <Text style={styles.label}>Categoria</Text>
+          <Text style={styles.label}>Categoría</Text>
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
@@ -185,13 +253,15 @@ export const EditItemScreen: React.FC = () => {
                   styles.categoryChip,
                   category === cat && styles.categoryChipActive,
                 ]}
-                onPress={() => setCategory(cat)}>
+                onPress={() => setCategory(cat)}
+                accessibilityRole="button"
+                accessibilityState={{selected: category === cat}}>
                 <Text
                   style={[
                     styles.categoryChipText,
                     category === cat && styles.categoryChipTextActive,
                   ]}>
-                  {cat}
+                  {CATEGORY_LABELS[cat] ?? cat}
                 </Text>
               </TouchableOpacity>
             ))}
@@ -200,13 +270,15 @@ export const EditItemScreen: React.FC = () => {
 
         {/* Tags Editor */}
         <View style={styles.inputGroup}>
-          <Text style={styles.label}>Etiquetas (para busqueda)</Text>
+          <Text style={styles.label}>Etiquetas (para búsqueda)</Text>
           <View style={styles.tagsContainer}>
             {tags.map(tag => (
               <TouchableOpacity
                 key={tag}
                 style={styles.tag}
-                onPress={() => removeTag(tag)}>
+                onPress={() => removeTag(tag)}
+                accessibilityRole="button"
+                accessibilityLabel={`Quitar etiqueta ${tag}`}>
                 <Text style={styles.tagText}>{tag}</Text>
                 <Text style={styles.tagRemove}>x</Text>
               </TouchableOpacity>
@@ -222,7 +294,11 @@ export const EditItemScreen: React.FC = () => {
               onSubmitEditing={addTag}
               returnKeyType="done"
             />
-            <TouchableOpacity style={styles.addTagButton} onPress={addTag}>
+            <TouchableOpacity
+              style={styles.addTagButton}
+              onPress={addTag}
+              accessibilityRole="button"
+              accessibilityLabel="Agregar etiqueta">
               <Text style={styles.addTagButtonText}>+</Text>
             </TouchableOpacity>
           </View>
@@ -256,7 +332,7 @@ export const EditItemScreen: React.FC = () => {
                 placeholder="Nota (opcional)"
                 placeholderTextColor="#666"
               />
-              {item.borrowedAt && (
+              {!!item.borrowedAt && (
                 <Text style={styles.borrowedDate}>
                   Prestado el: {new Date(item.borrowedAt).toLocaleDateString()}
                 </Text>
@@ -267,7 +343,7 @@ export const EditItemScreen: React.FC = () => {
 
         {/* Location Info (read-only) */}
         <View style={styles.infoSection}>
-          <Text style={styles.infoLabel}>Ubicacion</Text>
+          <Text style={styles.infoLabel}>Ubicación</Text>
           <Text style={styles.infoValue}>
             {item.containerName} ({item.containerLocation})
           </Text>
@@ -337,6 +413,23 @@ const styles = StyleSheet.create({
     height: 200,
     borderRadius: 12,
     backgroundColor: '#0f3460',
+  },
+  imagePlaceholder: {
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  placeholderIcon: {
+    fontSize: 40,
+    opacity: 0.5,
+  },
+  imageLoading: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    left: 0,
+    right: 0,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   confidenceBadge: {
     position: 'absolute',

@@ -1,4 +1,4 @@
-import React, {useState, useCallback} from 'react';
+import React, {useState, useEffect} from 'react';
 import {
   View,
   Text,
@@ -16,65 +16,135 @@ import {useStore} from '../store/useStore';
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
+const SEARCH_DEBOUNCE_MS = 300;
+const MIN_QUERY_LENGTH = 2;
+
 export const SearchScreen: React.FC = () => {
   const navigation = useNavigation<NavigationProp>();
-  const {searchResults, searchQuery, searchItems, clearSearch} = useStore();
+  const searchResults = useStore(state => state.searchResults);
+  const searchError = useStore(state => state.searchError);
+  const searchFromCache = useStore(state => state.searchFromCache);
+  const searchItems = useStore(state => state.searchItems);
+  const clearSearch = useStore(state => state.clearSearch);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const handleSearch = useCallback(
-    async (text: string) => {
-      setQuery(text);
-      if (text.length < 2) {
-        clearSearch();
-        return;
-      }
-
-      setLoading(true);
-      await searchItems(text);
+  // Debounce: busca 300 ms después de la última tecla.
+  useEffect(() => {
+    const text = query.trim();
+    if (text.length < MIN_QUERY_LENGTH) {
+      clearSearch();
       setLoading(false);
-    },
-    [searchItems, clearSearch],
-  );
+      return;
+    }
+    setLoading(true);
+    let active = true;
+    const timer = setTimeout(async () => {
+      await searchItems(text);
+      if (active) {
+        setLoading(false);
+      }
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [query, searchItems, clearSearch]);
 
-  const renderItem = ({item}: {item: Item}) => (
-    <TouchableOpacity
-      style={styles.resultCard}
-      onPress={() => navigation.navigate('EditItem', {item})}
-      onLongPress={() =>
-        navigation.navigate('ContainerDetail', {containerId: item.containerId})
-      }>
-      <Image
-        source={{uri: item.thumbnailUrl || item.imageUrl}}
-        style={styles.resultImage}
-      />
-      <View style={styles.resultInfo}>
-        <Text style={styles.resultName} numberOfLines={2}>
-          {item.name}
-        </Text>
-        {item.description && (
-          <Text style={styles.resultDescription} numberOfLines={2}>
-            {item.description}
+  const openContainer = (item: Item) =>
+    navigation.navigate('ContainerDetail', {containerId: item.containerId});
+  const editItem = (item: Item) => navigation.navigate('EditItem', {item});
+
+  const renderItem = ({item}: {item: Item}) => {
+    const imageUri = item.thumbnailUrl || item.imageUrl;
+    return (
+      <TouchableOpacity
+        style={styles.resultCard}
+        onPress={() => openContainer(item)}
+        accessibilityRole="button"
+        accessibilityLabel={`${item.name}, en ${item.containerName} ${item.containerLocation}`}
+        accessibilityHint="Abre la caja donde está guardado">
+        {imageUri ? (
+          <Image source={{uri: imageUri}} style={styles.resultImage} />
+        ) : (
+          <View style={[styles.resultImage, styles.imagePlaceholder]}>
+            <Text style={styles.placeholderIcon}>📷</Text>
+          </View>
+        )}
+        <View style={styles.resultInfo}>
+          <Text style={styles.resultName} numberOfLines={2}>
+            {item.name}
           </Text>
-        )}
-        <View style={styles.resultLocation}>
-          <View style={styles.locationBadge}>
-            <Text style={styles.locationText}>{item.containerLocation}</Text>
+          {!!item.description && (
+            <Text style={styles.resultDescription} numberOfLines={2}>
+              {item.description}
+            </Text>
+          )}
+          <View style={styles.resultLocation}>
+            <View style={styles.locationBadge}>
+              <Text style={styles.locationText}>{item.containerLocation}</Text>
+            </View>
+            <Text style={styles.containerName} numberOfLines={1}>
+              {item.containerName}
+            </Text>
           </View>
-          <Text style={styles.containerName}>{item.containerName}</Text>
+          {item.aiTags?.length > 0 && (
+            <View style={styles.tags}>
+              {item.aiTags.slice(0, 3).map(tag => (
+                <View key={tag} style={styles.tag}>
+                  <Text style={styles.tagText}>{tag}</Text>
+                </View>
+              ))}
+            </View>
+          )}
         </View>
-        {item.aiTags?.length > 0 && (
-          <View style={styles.tags}>
-            {item.aiTags.slice(0, 3).map((tag, index) => (
-              <View key={index} style={styles.tag}>
-                <Text style={styles.tagText}>{tag}</Text>
-              </View>
-            ))}
-          </View>
-        )}
+        <TouchableOpacity
+          style={styles.editButton}
+          onPress={() => editItem(item)}
+          accessibilityRole="button"
+          accessibilityLabel={`Editar ${item.name}`}>
+          <Text style={styles.editButtonText}>Editar</Text>
+        </TouchableOpacity>
+      </TouchableOpacity>
+    );
+  };
+
+  const hasQuery = query.trim().length >= MIN_QUERY_LENGTH;
+
+  const renderEmpty = () => {
+    if (!hasQuery) {
+      return (
+        <View style={styles.emptyContainer}>
+          <Text style={styles.emptyText}>Busca tus artículos</Text>
+          <Text style={styles.emptySubtext}>
+            Escribe al menos 2 caracteres para buscar
+          </Text>
+        </View>
+      );
+    }
+    if (loading) {
+      return (
+        <View style={styles.emptyContainer}>
+          <ActivityIndicator size="large" color="#e94560" />
+          <Text style={styles.loadingText}>Buscando...</Text>
+        </View>
+      );
+    }
+    if (searchError) {
+      return (
+        <View style={styles.emptyContainer}>
+          <Text style={styles.emptyText}>No se pudo buscar</Text>
+          <Text style={styles.emptySubtext}>{searchError}</Text>
+        </View>
+      );
+    }
+    return (
+      <View style={styles.emptyContainer}>
+        <Text style={styles.emptyText}>No se encontraron resultados</Text>
+        <Text style={styles.emptySubtext}>Intenta con otras palabras clave</Text>
       </View>
-    </TouchableOpacity>
-  );
+    );
+  };
 
   return (
     <View style={styles.container}>
@@ -85,57 +155,47 @@ export const SearchScreen: React.FC = () => {
       <View style={styles.searchContainer}>
         <TextInput
           style={styles.searchInput}
-          placeholder="Buscar articulos..."
+          placeholder="Buscar artículos..."
           placeholderTextColor="#666"
           value={query}
-          onChangeText={handleSearch}
+          onChangeText={setQuery}
           autoCorrect={false}
           returnKeyType="search"
+          accessibilityLabel="Buscar artículos"
         />
+        {loading && hasQuery && (
+          <ActivityIndicator
+            style={styles.inlineSpinner}
+            size="small"
+            color="#e94560"
+          />
+        )}
         {query.length > 0 && (
           <TouchableOpacity
             style={styles.clearButton}
-            onPress={() => {
-              setQuery('');
-              clearSearch();
-            }}>
+            onPress={() => setQuery('')}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Borrar búsqueda">
             <Text style={styles.clearButtonText}>x</Text>
           </TouchableOpacity>
         )}
       </View>
 
-      {loading ? (
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color="#e94560" />
-          <Text style={styles.loadingText}>Buscando...</Text>
-        </View>
-      ) : (
-        <FlatList
-          data={searchResults}
-          renderItem={renderItem}
-          keyExtractor={item => item.id}
-          contentContainerStyle={styles.list}
-          ListEmptyComponent={
-            query.length >= 2 ? (
-              <View style={styles.emptyContainer}>
-                <Text style={styles.emptyText}>
-                  No se encontraron resultados
-                </Text>
-                <Text style={styles.emptySubtext}>
-                  Intenta con otras palabras clave
-                </Text>
-              </View>
-            ) : (
-              <View style={styles.emptyContainer}>
-                <Text style={styles.emptyText}>Busca tus articulos</Text>
-                <Text style={styles.emptySubtext}>
-                  Escribe al menos 2 caracteres para buscar
-                </Text>
-              </View>
-            )
-          }
-        />
+      {hasQuery && searchFromCache && searchResults.length > 0 && (
+        <Text style={styles.cacheNote}>
+          Sin conexión: resultados guardados en el teléfono
+        </Text>
       )}
+
+      <FlatList
+        data={hasQuery ? searchResults : []}
+        renderItem={renderItem}
+        keyExtractor={item => item.id}
+        contentContainerStyle={styles.list}
+        keyboardShouldPersistTaps="handled"
+        ListEmptyComponent={renderEmpty()}
+      />
     </View>
   );
 };
@@ -185,10 +245,39 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: 'bold',
   },
-  loadingContainer: {
-    flex: 1,
+  inlineSpinner: {
+    position: 'absolute',
+    right: 52,
+  },
+  cacheNote: {
+    color: '#aaa',
+    fontSize: 12,
+    marginHorizontal: 20,
+    marginBottom: 10,
+  },
+  imagePlaceholder: {
     justifyContent: 'center',
     alignItems: 'center',
+  },
+  placeholderIcon: {
+    fontSize: 28,
+    opacity: 0.5,
+  },
+  editButton: {
+    alignSelf: 'center',
+    marginRight: 10,
+    minHeight: 44,
+    minWidth: 44,
+    paddingHorizontal: 12,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderRadius: 8,
+    backgroundColor: '#0f3460',
+  },
+  editButtonText: {
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '600',
   },
   loadingText: {
     color: '#888',

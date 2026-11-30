@@ -14,6 +14,7 @@ import {
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {RootStackParamList} from '../types';
 import {useStore} from '../store/useStore';
+import {describeApiError} from '../services/errors';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Register'>;
@@ -34,23 +35,20 @@ export const RegisterScreen: React.FC<Props> = ({navigation}) => {
     }
 
     if (password !== confirmPassword) {
-      Alert.alert('Error', 'Las contrasenas no coinciden');
+      Alert.alert('Error', 'Las contraseñas no coinciden');
       return;
     }
 
     if (password.length < 6) {
-      Alert.alert('Error', 'La contrasena debe tener al menos 6 caracteres');
+      Alert.alert('Error', 'La contraseña debe tener al menos 6 caracteres');
       return;
     }
 
     setLoading(true);
     try {
       await register(email, password, name);
-    } catch (error: any) {
-      Alert.alert(
-        'Error',
-        error.response?.data?.message || 'Error al registrarse',
-      );
+    } catch (error) {
+      Alert.alert('No se pudo crear la cuenta', describeApiError(error).message);
     } finally {
       setLoading(false);
     }
@@ -62,8 +60,8 @@ export const RegisterScreen: React.FC<Props> = ({navigation}) => {
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
       <ScrollView contentContainerStyle={styles.scrollContent}>
         <View style={styles.content}>
-          <Text style={styles.title}>Crear Cuenta</Text>
-          <Text style={styles.subtitle}>Unete a BoxFinder</Text>
+          <Text style={styles.title}>Crear cuenta</Text>
+          <Text style={styles.subtitle}>Únete a BoxFinder</Text>
 
           <View style={styles.form}>
             <TextInput
@@ -77,7 +75,7 @@ export const RegisterScreen: React.FC<Props> = ({navigation}) => {
 
             <TextInput
               style={styles.input}
-              placeholder="Email"
+              placeholder="Correo"
               placeholderTextColor="#999"
               value={email}
               onChangeText={setEmail}
@@ -88,7 +86,7 @@ export const RegisterScreen: React.FC<Props> = ({navigation}) => {
 
             <TextInput
               style={styles.input}
-              placeholder="Contrasena"
+              placeholder="Contraseña"
               placeholderTextColor="#999"
               value={password}
               onChangeText={setPassword}
@@ -97,7 +95,7 @@ export const RegisterScreen: React.FC<Props> = ({navigation}) => {
 
             <TextInput
               style={styles.input}
-              placeholder="Confirmar Contrasena"
+              placeholder="Confirmar contraseña"
               placeholderTextColor="#999"
               value={confirmPassword}
               onChangeText={setConfirmPassword}
@@ -107,20 +105,22 @@ export const RegisterScreen: React.FC<Props> = ({navigation}) => {
             <TouchableOpacity
               style={[styles.button, loading && styles.buttonDisabled]}
               onPress={handleRegister}
-              disabled={loading}>
+              disabled={loading}
+              accessibilityRole="button">
               {loading ? (
                 <ActivityIndicator color="#fff" />
               ) : (
-                <Text style={styles.buttonText}>Crear Cuenta</Text>
+                <Text style={styles.buttonText}>Crear cuenta</Text>
               )}
             </TouchableOpacity>
 
             <TouchableOpacity
               style={styles.linkButton}
-              onPress={() => navigation.goBack()}>
+              onPress={() => navigation.goBack()}
+              accessibilityRole="button">
               <Text style={styles.linkText}>
-                Ya tienes cuenta?{' '}
-                <Text style={styles.linkBold}>Inicia Sesion</Text>
+                ¿Ya tienes cuenta?{' '}
+                <Text style={styles.linkBold}>Inicia sesión</Text>
               </Text>
             </TouchableOpacity>
           </View>

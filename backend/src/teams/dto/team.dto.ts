@@ -1,4 +1,6 @@
-import { IsString, IsNotEmpty, IsOptional, IsEmail } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { IsString, IsNotEmpty, IsOptional, IsEmail, IsIn } from 'class-validator';
+import { TEAM_ROLES } from '../../access/access.util';
 
 export class CreateTeamDto {
   @IsString()
@@ -13,18 +15,20 @@ export class UpdateTeamDto {
 }
 
 export class InviteMemberDto {
+  @Transform(({ value }) =>
+    typeof value === 'string' ? value.trim().toLowerCase() : value,
+  )
   @IsEmail()
   @IsNotEmpty()
   email: string;
 
-  @IsString()
   @IsOptional()
+  @IsIn(TEAM_ROLES, { message: 'role debe ser admin, member o viewer' })
   role?: string; // "admin", "member", "viewer"
 }
 
 export class UpdateMemberRoleDto {
-  @IsString()
-  @IsNotEmpty()
+  @IsIn(TEAM_ROLES, { message: 'role debe ser admin, member o viewer' })
   role: string;
 }
 

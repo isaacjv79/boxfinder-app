@@ -1,4 +1,4 @@
-import React, {useState, useCallback, useEffect} from 'react';
+import React, {useState, useCallback, useEffect, useMemo} from 'react';
 import {
   View,
   Text,
@@ -11,13 +11,36 @@ import {
   TextInput,
   ScrollView,
 } from 'react-native';
-import {useNavigation, useFocusEffect} from '@react-navigation/native';
+import {
+  useNavigation,
+  useFocusEffect,
+  useRoute,
+  RouteProp,
+} from '@react-navigation/native';
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {RootStackParamList, Container} from '../types';
 import {useStore} from '../store/useStore';
 import {useNetworkStatus} from '../hooks/useNetworkStatus';
+import {syncQueue} from '../services/syncQueue';
+import {describeApiError} from '../services/errors';
+import {RefreshErrorBanner} from '../components/RefreshErrorBanner';
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
+// El escáner manda aquí la etiqueta (UUID) de una caja que aún no existe.
+type HomeRouteProp = RouteProp<
+  {Home: {pendingQrCode?: string} | undefined},
+  'Home'
+>;
+
+const ENTITY_LABELS: Record<string, string> = {
+  container: 'Caja',
+  item: 'Artículo',
+};
+const OPERATION_LABELS: Record<string, string> = {
+  CREATE: 'crear',
+  UPDATE: 'editar',
+  DELETE: 'eliminar',
+};
 
 const COLORS = [
   '#e94560',
@@ -32,16 +55,18 @@ const COLUMNS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
 export const HomeScreen: React.FC = () => {
   const navigation = useNavigation<NavigationProp>();
-  const {
-    containers,
-    loadContainers,
-    addContainer,
-    deleteContainer,
-    pendingSyncCount,
-    updatePendingSyncCount,
-    syncPendingOperations,
-    setOfflineStatus,
-  } = useStore();
+  const route = useRoute<HomeRouteProp>();
+  const containers = useStore(s => s.containers);
+  const containersError = useStore(s => s.containersError);
+  const isOfflineData = useStore(s => s.isOfflineData);
+  const failedSyncCount = useStore(s => s.failedSyncCount);
+  const clearFailedSync = useStore(s => s.clearFailedSync);
+  const loadContainers = useStore(s => s.loadContainers);
+  const addContainer = useStore(s => s.addContainer);
+  const deleteContainer = useStore(s => s.deleteContainer);
+  const pendingSyncCount = useStore(s => s.pendingSyncCount);
+  const updatePendingSyncCount = useStore(s => s.updatePendingSyncCount);
+  const syncPendingOperations = useStore(s => s.syncPendingOperations);
   const {isOffline} = useNetworkStatus();
   const [refreshing, setRefreshing] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
@@ -54,11 +79,36 @@ export const HomeScreen: React.FC = () => {
     color: COLORS[0],
     parentId: undefined as string | undefined,
   });
+  // Etiqueta escaneada que se vinculará a la caja nueva.
+  const [pendingQrCode, setPendingQrCode] = useState<string | undefined>();
 
-  // Update offline status in store
+  const containersWithChildren = useMemo(() => {
+    const ids = new Set<string>();
+    containers.forEach(c => {
+      if (c.parentId) {
+        ids.add(c.parentId);
+      }
+    });
+    return ids;
+  }, [containers]);
+
+  // Llega desde el escáner: abrir el alta con la etiqueta vinculada.
+  const routeQrCode = route.params?.pendingQrCode;
   useEffect(() => {
-    setOfflineStatus(isOffline);
-  }, [isOffline, setOfflineStatus]);
+    if (routeQrCode) {
+      setPendingQrCode(routeQrCode);
+      setModalVisible(true);
+      (navigation as unknown as {setParams: (p: object) => void}).setParams({
+        pendingQrCode: undefined,
+      });
+    }
+  }, [routeQrCode, navigation]);
+
+  const closeModal = () => {
+    setModalVisible(false);
+    setShowParentPicker(false);
+    setPendingQrCode(undefined);
+  };
 
   // Update pending sync count on focus
   useFocusEffect(
@@ -83,20 +133,27 @@ export const HomeScreen: React.FC = () => {
 
   const handleAddContainer = async () => {
     if (!newContainer.name.trim()) {
-      Alert.alert('Error', 'Por favor ingresa un nombre para el contenedor');
+      Alert.alert('Error', 'Por favor ingresa un nombre para la caja');
+      return;
+    }
+    const row = parseInt(newContainer.row, 10);
+    if (!Number.isFinite(row) || row < 1) {
+      Alert.alert('Error', 'La fila debe ser un número mayor a 0');
       return;
     }
 
     try {
       await addContainer(
         newContainer.name,
-        parseInt(newContainer.row, 10),
+        row,
         newContainer.column,
         newContainer.description || undefined,
         newContainer.color,
         newContainer.parentId,
+        undefined,
+        pendingQrCode,
       );
-      setModalVisible(false);
+      closeModal();
       setNewContainer({
         name: '',
         row: '1',
@@ -105,15 +162,30 @@ export const HomeScreen: React.FC = () => {
         color: COLORS[0],
         parentId: undefined,
       });
-    } catch (error: any) {
-      Alert.alert('Error', error.message || 'Error al crear contenedor');
+    } catch (error) {
+      const info = describeApiError(error);
+      if (info.kind === 'conflict' && pendingQrCode) {
+        Alert.alert(
+          'Etiqueta en uso',
+          'Esta etiqueta ya está vinculada a otra caja. Escanéala de nuevo para abrir esa caja, o crea la caja sin etiqueta.',
+          [
+            {text: 'Cancelar', style: 'cancel'},
+            {
+              text: 'Crear sin etiqueta',
+              onPress: () => setPendingQrCode(undefined),
+            },
+          ],
+        );
+        return;
+      }
+      Alert.alert('Error', info.message || 'No se pudo crear la caja');
     }
   };
 
   const handleDeleteContainer = (container: Container) => {
     Alert.alert(
-      'Eliminar Contenedor',
-      `Estas seguro de eliminar "${container.name}"? Se eliminaran todos los articulos dentro.`,
+      'Eliminar caja',
+      `¿Estás seguro de eliminar "${container.name}"? Se eliminarán todos los artículos que contiene.`,
       [
         {text: 'Cancelar', style: 'cancel'},
         {
@@ -122,9 +194,49 @@ export const HomeScreen: React.FC = () => {
           onPress: async () => {
             try {
               await deleteContainer(container.id);
-            } catch (error: any) {
-              Alert.alert('Error', 'No se pudo eliminar el contenedor');
+            } catch (error) {
+              Alert.alert(
+                'No se pudo eliminar la caja',
+                describeApiError(error).message,
+              );
             }
+          },
+        },
+      ],
+    );
+  };
+
+  const showFailedSync = async () => {
+    let lines = '';
+    try {
+      const failed = await syncQueue.getFailedOperations();
+      lines = failed
+        .slice(0, 10)
+        .map(op => {
+          const entity = ENTITY_LABELS[op.entity] ?? op.entity;
+          const action = OPERATION_LABELS[op.type] ?? op.type;
+          const name =
+            op.data && typeof op.data.name === 'string' ? ` «${op.data.name}»` : '';
+          return `• ${entity}${name}: ${action}`;
+        })
+        .join('\n');
+      if (failed.length > 10) {
+        lines += `\n… y ${failed.length - 10} más`;
+      }
+    } catch {
+      lines = 'No se pudo leer el detalle.';
+    }
+    Alert.alert(
+      'Cambios que no se pudieron sincronizar',
+      `${lines}\n\nEl servidor los rechazó. Puedes descartarlos; no se volverán a intentar.`,
+      [
+        {text: 'Cerrar', style: 'cancel'},
+        {
+          text: 'Descartar',
+          style: 'destructive',
+          onPress: async () => {
+            await clearFailedSync();
+            await updatePendingSyncCount();
           },
         },
       ],
@@ -138,7 +250,7 @@ export const HomeScreen: React.FC = () => {
   };
 
   const renderContainer = ({item}: {item: Container}) => {
-    const hasChildren = containers.some(c => c.parentId === item.id);
+    const hasChildren = containersWithChildren.has(item.id);
 
     return (
       <TouchableOpacity
@@ -155,7 +267,7 @@ export const HomeScreen: React.FC = () => {
                 <Text style={styles.childBadgeText}>📦</Text>
               </View>
             )}
-            {item.teamName && (
+            {!!item.teamName && (
               <View style={styles.teamBadge}>
                 <Text style={styles.teamBadgeText}>👥</Text>
               </View>
@@ -163,17 +275,19 @@ export const HomeScreen: React.FC = () => {
           </View>
         </View>
         <Text style={styles.containerName}>{item.name}</Text>
-        {item.parentName && (
+        {!!item.parentName && (
           <Text style={styles.parentInfo}>
             en {item.parentName}
           </Text>
         )}
-        {item.description && !item.parentName && (
+        {!!item.description && !item.parentName && (
           <Text style={styles.containerDescription} numberOfLines={1}>
             {item.description}
           </Text>
         )}
-        <Text style={styles.itemCount}>{item.itemCount} items</Text>
+        <Text style={styles.itemCount}>
+          {item.itemCount} {item.itemCount === 1 ? 'artículo' : 'artículos'}
+        </Text>
       </TouchableOpacity>
     );
   };
@@ -183,10 +297,12 @@ export const HomeScreen: React.FC = () => {
   return (
     <View style={styles.container}>
       <View style={styles.header}>
-        <Text style={styles.title}>Mis Contenedores</Text>
+        <Text style={styles.title}>Mis cajas</Text>
         <TouchableOpacity
           style={styles.addButton}
-          onPress={() => setModalVisible(true)}>
+          onPress={() => setModalVisible(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Agregar caja">
           <Text style={styles.addButtonText}>+</Text>
         </TouchableOpacity>
       </View>
@@ -195,7 +311,7 @@ export const HomeScreen: React.FC = () => {
       {isOffline && (
         <View style={styles.offlineBanner}>
           <Text style={styles.offlineBannerText}>
-            Sin conexion - Modo offline
+            Sin conexión: los cambios se sincronizarán al volver
           </Text>
           {pendingSyncCount > 0 && (
             <View style={styles.pendingBadge}>
@@ -209,9 +325,36 @@ export const HomeScreen: React.FC = () => {
       {!isOffline && pendingSyncCount > 0 && (
         <TouchableOpacity
           style={styles.syncingBanner}
-          onPress={syncPendingOperations}>
+          onPress={syncPendingOperations}
+          accessibilityRole="button">
           <Text style={styles.syncingBannerText}>
             Sincronizando {pendingSyncCount} cambios...
+          </Text>
+        </TouchableOpacity>
+      )}
+
+      {/* Datos de la caché */}
+      {!isOffline && isOfflineData && !containersError && (
+        <View style={styles.cachedBanner}>
+          <Text style={styles.cachedBannerText}>
+            Mostrando datos guardados en el teléfono
+          </Text>
+        </View>
+      )}
+
+      {/* Error al refrescar con datos en pantalla */}
+      <RefreshErrorBanner error={containersError} hasData={containers.length > 0} onRetry={onRefresh} />
+
+      {/* Cambios rechazados por el servidor */}
+      {failedSyncCount > 0 && (
+        <TouchableOpacity
+          style={styles.failedBanner}
+          onPress={showFailedSync}
+          accessibilityRole="button">
+          <Text style={styles.failedBannerText}>
+            {failedSyncCount === 1
+              ? '1 cambio no se pudo sincronizar · Ver detalle'
+              : `${failedSyncCount} cambios no se pudieron sincronizar · Ver detalle`}
           </Text>
         </TouchableOpacity>
       )}
@@ -230,12 +373,25 @@ export const HomeScreen: React.FC = () => {
           />
         }
         ListEmptyComponent={
-          <View style={styles.emptyContainer}>
-            <Text style={styles.emptyText}>No tienes contenedores</Text>
-            <Text style={styles.emptySubtext}>
-              Presiona + para agregar tu primer contenedor
-            </Text>
-          </View>
+          containersError ? (
+            <View style={styles.emptyContainer}>
+              <Text style={styles.emptyText}>No se pudo cargar tus cajas</Text>
+              <Text style={styles.emptySubtext}>{containersError}</Text>
+              <TouchableOpacity
+                style={styles.retryButton}
+                onPress={onRefresh}
+                accessibilityRole="button">
+                <Text style={styles.retryButtonText}>Reintentar</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={styles.emptyContainer}>
+              <Text style={styles.emptyText}>No tienes cajas</Text>
+              <Text style={styles.emptySubtext}>
+                Presiona + para agregar tu primera caja
+              </Text>
+            </View>
+          )
         }
       />
 
@@ -244,11 +400,19 @@ export const HomeScreen: React.FC = () => {
         animationType="slide"
         transparent={true}
         visible={modalVisible}
-        onRequestClose={() => setModalVisible(false)}>
+        onRequestClose={closeModal}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
             <ScrollView showsVerticalScrollIndicator={false}>
-              <Text style={styles.modalTitle}>Nuevo Contenedor</Text>
+              <Text style={styles.modalTitle}>Nueva caja</Text>
+
+              {!!pendingQrCode && (
+                <View style={styles.qrNotice}>
+                  <Text style={styles.qrNoticeText}>
+                    Se vinculará a la etiqueta escaneada
+                  </Text>
+                </View>
+              )}
 
               <TextInput
                 style={styles.input}
@@ -261,7 +425,7 @@ export const HomeScreen: React.FC = () => {
               />
 
               {/* Parent Container Selector */}
-              <Text style={styles.inputLabel}>Contenedor padre (opcional)</Text>
+              <Text style={styles.inputLabel}>Dentro de otra caja (opcional)</Text>
               <TouchableOpacity
                 style={styles.parentSelector}
                 onPress={() => setShowParentPicker(!showParentPicker)}>
@@ -349,7 +513,7 @@ export const HomeScreen: React.FC = () => {
 
               <TextInput
                 style={[styles.input, styles.textArea]}
-                placeholder="Descripcion (opcional)"
+                placeholder="Descripción (opcional)"
                 placeholderTextColor="#666"
                 value={newContainer.description}
                 onChangeText={text =>
@@ -371,6 +535,10 @@ export const HomeScreen: React.FC = () => {
                     onPress={() =>
                       setNewContainer(prev => ({...prev, color}))
                     }
+                    hitSlop={4}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Color ${color}`}
+                    accessibilityState={{selected: newContainer.color === color}}
                   />
                 ))}
               </View>
@@ -378,10 +546,7 @@ export const HomeScreen: React.FC = () => {
               <View style={styles.modalButtons}>
                 <TouchableOpacity
                   style={styles.cancelButton}
-                  onPress={() => {
-                    setModalVisible(false);
-                    setShowParentPicker(false);
-                  }}>
+                  onPress={closeModal}>
                   <Text style={styles.cancelButtonText}>Cancelar</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
@@ -532,6 +697,52 @@ const styles = StyleSheet.create({
   itemCount: {
     color: '#888',
     fontSize: 12,
+  },
+  cachedBanner: {
+    backgroundColor: '#16213e',
+    paddingVertical: 6,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+  },
+  cachedBannerText: {
+    color: '#aaa',
+    fontSize: 12,
+  },
+  failedBanner: {
+    backgroundColor: '#533483',
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+  },
+  failedBannerText: {
+    color: '#fff',
+    fontSize: 13,
+    textAlign: 'center',
+  },
+  retryButton: {
+    marginTop: 16,
+    backgroundColor: '#e94560',
+    paddingHorizontal: 24,
+    paddingVertical: 12,
+    borderRadius: 10,
+    minHeight: 44,
+    justifyContent: 'center',
+  },
+  retryButtonText: {
+    color: '#fff',
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  qrNotice: {
+    backgroundColor: '#0f3460',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 12,
+  },
+  qrNoticeText: {
+    color: '#fff',
+    fontSize: 14,
+    textAlign: 'center',
   },
   emptyContainer: {
     flex: 1,
