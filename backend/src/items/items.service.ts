@@ -102,6 +102,12 @@ export class ItemsService {
       const stored = await this.storeImage(image);
       imageUrl = stored.imageUrl;
       thumbnailUrl = stored.thumbnailUrl;
+    } else if (isCloudinaryUrl(imageUrl)) {
+      // Las URLs de Cloudinary solo las escribe `storeImage`: así, al borrar,
+      // una URL de Cloudinary guardada siempre es una subida de este servicio.
+      throw new BadRequestException(
+        'Sube la imagen en base64; no se aceptan enlaces de Cloudinary',
+      );
     }
 
     const item = await this.prisma.item.create({
@@ -212,7 +218,7 @@ export class ItemsService {
     if (publicId) {
       try {
         const shared = await this.prisma.item.count({
-          where: { imageUrl: item.imageUrl, id: { not: item.id } },
+          where: { imageUrl: { contains: `/${publicId}.` }, id: { not: item.id } },
         });
         if (shared === 0) await cloudinary.uploader.destroy(publicId);
       } catch (error) {
@@ -405,6 +411,14 @@ export class ItemsService {
       return null;
     }
     return `${CLOUDINARY_FOLDER}/${name}`;
+  }
+}
+
+function isCloudinaryUrl(url: string): boolean {
+  try {
+    return /(^|\.)cloudinary\.com$/i.test(new URL(url).hostname);
+  } catch {
+    return false;
   }
 }
 
