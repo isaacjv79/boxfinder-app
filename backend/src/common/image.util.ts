@@ -28,6 +28,8 @@ export function isDataUrl(value: string): boolean {
 const DATA_PREFIX_RE = /^data:[^,]{0,100}?,/i;
 
 export const THUMBNAIL_MAX_SIDE = 240;
+/** Tope de píxeles al decodificar: frena imágenes «bomba» (pocas KB, miles de MP). */
+const SHARP_INPUT = { limitInputPixels: 40_000_000 } as const;
 export const THUMBNAIL_QUALITY = 60;
 
 /**
@@ -112,7 +114,7 @@ export async function normalizeImage(input: string): Promise<NormalizedImage> {
 
   if (mime === 'image/heic' || mime === null) {
     try {
-      buffer = await sharp(buffer).rotate().jpeg({ quality: 85 }).toBuffer();
+      buffer = await sharp(buffer, SHARP_INPUT).rotate().jpeg({ quality: 85 }).toBuffer();
       mime = 'image/jpeg';
     } catch {
       throw new InvalidImageError(
@@ -149,7 +151,7 @@ export function cleanStoredDataUrl(stored: string): string {
 
 /** Miniatura JPEG (~240 px lado mayor, calidad ~60) como data URL. */
 export async function makeThumbnailDataUrl(buffer: Buffer): Promise<string> {
-  const thumb = await sharp(buffer)
+  const thumb = await sharp(buffer, SHARP_INPUT)
     .rotate()
     .resize(THUMBNAIL_MAX_SIDE, THUMBNAIL_MAX_SIDE, {
       fit: 'inside',

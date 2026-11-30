@@ -39,6 +39,8 @@ const SEARCH_LIMIT = 100;
 const MAX_SEARCH_TERMS = 8;
 const ITEM_REF_SELECT = { id: true, containerId: true } satisfies Prisma.ItemSelect;
 
+const CLOUDINARY_FOLDER = 'boxfinder';
+
 @Injectable()
 export class ItemsService {
   private readonly logger = new Logger(ItemsService.name);
@@ -203,10 +205,16 @@ export class ItemsService {
     });
     await this.access.assertWrite(userId, item.containerId);
 
-    if (this.cloudinaryEnabled && item.imageUrl.includes('res.cloudinary.com')) {
+    // Solo se borra de Cloudinary lo que subió este servicio (nube y carpeta
+    // propias) y que ningún otro artículo usa: `imageUrl` puede venir del
+    // cliente en un update, así que no basta con que «parezca» de Cloudinary.
+    const publicId = this.ownCloudinaryPublicId(item.imageUrl);
+    if (publicId) {
       try {
-        const publicId = this.extractPublicId(item.imageUrl);
-        if (publicId) await cloudinary.uploader.destroy(publicId);
+        const shared = await this.prisma.item.count({
+          where: { imageUrl: item.imageUrl, id: { not: item.id } },
+        });
+        if (shared === 0) await cloudinary.uploader.destroy(publicId);
       } catch (error) {
         this.logger.warn(
           `No se pudo borrar la imagen de Cloudinary: ${errorMessage(error)}`,
@@ -354,7 +362,7 @@ export class ItemsService {
       cloudinary.uploader.upload(
         dataUrl,
         {
-          folder: 'boxfinder',
+          folder: CLOUDINARY_FOLDER,
           eager: [
             {
               width: THUMBNAIL_MAX_SIDE,
@@ -373,12 +381,30 @@ export class ItemsService {
     });
   }
 
-  private extractPublicId(url: string): string | null {
-    const parts = url.split('/');
-    if (parts.length < 2) return null;
-    const filename = parts[parts.length - 1];
-    const folder = parts[parts.length - 2];
-    return `${folder}/${filename.split('.')[0]}`;
+  /** public_id de una imagen subida por este servicio, o null si la URL no es nuestra. */
+  private ownCloudinaryPublicId(url: string): string | null {
+    if (!this.cloudinaryEnabled) return null;
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'res.cloudinary.com') {
+      return null;
+    }
+    const cloudName = this.configService.get<string>('CLOUDINARY_CLOUD_NAME');
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    const file = parts[parts.length - 1] ?? '';
+    const name = file.replace(/\.[a-z0-9]+$/i, '');
+    if (
+      parts[0] !== cloudName ||
+      parts[parts.length - 2] !== CLOUDINARY_FOLDER ||
+      !/^[A-Za-z0-9_-]+$/.test(name)
+    ) {
+      return null;
+    }
+    return `${CLOUDINARY_FOLDER}/${name}`;
   }
 }
 
