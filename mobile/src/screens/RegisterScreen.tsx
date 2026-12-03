@@ -1,199 +1,235 @@
-import React, {useState} from 'react';
+import React, { useRef, useState } from 'react';
+import { StyleSheet, TextInput, View } from 'react-native';
+import Animated from 'react-native-reanimated';
+import { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { ChevronLeft } from 'lucide-react-native';
+import { RootStackParamList } from '../navigation/types';
+import { useStore } from '../store/useStore';
+import { describeApiError } from '../services/errors';
+import { t } from '../i18n/es';
+import { useThemedStyles, Theme } from '../theme';
 import {
-  View,
+  Button,
+  Field,
+  FormError,
+  IconButton,
+  Logo,
+  Screen,
   Text,
-  TextInput,
-  TouchableOpacity,
-  StyleSheet,
-  Alert,
-  ActivityIndicator,
-  KeyboardAvoidingView,
-  Platform,
-  ScrollView,
-} from 'react-native';
-import {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import {RootStackParamList} from '../types';
-import {useStore} from '../store/useStore';
-import {describeApiError} from '../services/errors';
+  useStagger,
+  haptics,
+  isEmail,
+} from '../ui';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Register'>;
 };
 
-export const RegisterScreen: React.FC<Props> = ({navigation}) => {
+const MIN_PASSWORD = 6;
+
+type Errors = {
+  name?: string;
+  email?: string;
+  password?: string;
+  confirm?: string;
+  form?: string;
+};
+
+export const RegisterScreen: React.FC<Props> = ({ navigation }) => {
+  const styles = useThemedStyles(makeStyles);
+  const enter = useStagger();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [loading, setLoading] = useState(false);
+  const [errors, setErrors] = useState<Errors>({});
+  const emailRef = useRef<TextInput>(null);
+  const passwordRef = useRef<TextInput>(null);
+  const confirmRef = useRef<TextInput>(null);
   const register = useStore(state => state.register);
 
+  const clear = (key: keyof Errors) => {
+    if (errors[key] || errors.form) {
+      setErrors(e => ({ ...e, [key]: undefined, form: undefined }));
+    }
+  };
+
+  const validate = (): Errors => {
+    const next: Errors = {};
+    if (!name.trim()) {
+      next.name = t.auth.errors.nameRequired;
+    }
+    if (!email.trim()) {
+      next.email = t.auth.errors.emailRequired;
+    } else if (!isEmail(email.trim())) {
+      next.email = t.auth.errors.emailInvalid;
+    }
+    if (!password) {
+      next.password = t.auth.errors.passwordRequired;
+    } else if (password.length < MIN_PASSWORD) {
+      next.password = t.auth.errors.passwordShort;
+    }
+    if (password && confirmPassword !== password) {
+      next.confirm = t.auth.errors.passwordMismatch;
+    }
+    return next;
+  };
+
   const handleRegister = async () => {
-    if (!name.trim() || !email.trim() || !password.trim()) {
-      Alert.alert('Error', 'Por favor completa todos los campos');
+    const found = validate();
+    setErrors(found);
+    if (Object.values(found).some(Boolean)) {
+      haptics.warning();
       return;
     }
-
-    if (password !== confirmPassword) {
-      Alert.alert('Error', 'Las contraseñas no coinciden');
-      return;
-    }
-
-    if (password.length < 6) {
-      Alert.alert('Error', 'La contraseña debe tener al menos 6 caracteres');
-      return;
-    }
-
     setLoading(true);
     try {
-      await register(email, password, name);
+      await register(email.trim(), password, name.trim());
     } catch (error) {
-      Alert.alert('No se pudo crear la cuenta', describeApiError(error).message);
-    } finally {
+      haptics.warning();
+      setErrors({ form: describeApiError(error).message });
       setLoading(false);
     }
   };
 
+
   return (
-    <KeyboardAvoidingView
-      style={styles.container}
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        <View style={styles.content}>
-          <Text style={styles.title}>Crear cuenta</Text>
-          <Text style={styles.subtitle}>Únete a BoxFinder</Text>
+    <Screen
+      scroll
+      keyboard
+      edges={['top', 'bottom']}
+      contentStyle={styles.content}
+    >
+      <IconButton
+        icon={ChevronLeft}
+        accessibilityLabel={t.common.back}
+        onPress={() => navigation.goBack()}
+        style={styles.back}
+      />
 
-          <View style={styles.form}>
-            <TextInput
-              style={styles.input}
-              placeholder="Nombre"
-              placeholderTextColor="#999"
-              value={name}
-              onChangeText={setName}
-              autoCapitalize="words"
-            />
+      <Animated.View entering={enter()} style={styles.heading}>
+        <Logo size={44} />
+        <Text variant="display">{t.auth.registerTitle}</Text>
+        <Text color="inkMuted">{t.auth.registerSubtitle}</Text>
+      </Animated.View>
 
-            <TextInput
-              style={styles.input}
-              placeholder="Correo"
-              placeholderTextColor="#999"
-              value={email}
-              onChangeText={setEmail}
-              keyboardType="email-address"
-              autoCapitalize="none"
-              autoCorrect={false}
-            />
+      <Animated.View entering={enter()} style={styles.form}>
+        <Field
+          label={t.auth.name}
+          placeholder={t.auth.namePlaceholder}
+          value={name}
+          onChangeText={text => {
+            setName(text);
+            clear('name');
+          }}
+          error={errors.name}
+          autoCapitalize="words"
+          autoComplete="name"
+          textContentType="name"
+          returnKeyType="next"
+          submitBehavior="submit"
+          onSubmitEditing={() => emailRef.current?.focus()}
+          editable={!loading}
+        />
+        <Field
+          ref={emailRef}
+          label={t.auth.email}
+          placeholder={t.auth.emailPlaceholder}
+          value={email}
+          onChangeText={text => {
+            setEmail(text);
+            clear('email');
+          }}
+          error={errors.email}
+          keyboardType="email-address"
+          autoCapitalize="none"
+          autoCorrect={false}
+          autoComplete="email"
+          textContentType="username"
+          returnKeyType="next"
+          submitBehavior="submit"
+          onSubmitEditing={() => passwordRef.current?.focus()}
+          editable={!loading}
+        />
+        <Field
+          ref={passwordRef}
+          label={t.auth.password}
+          hint={t.auth.passwordHint}
+          value={password}
+          onChangeText={text => {
+            setPassword(text);
+            clear('password');
+          }}
+          error={errors.password}
+          secure
+          autoComplete="new-password"
+          textContentType="newPassword"
+          returnKeyType="next"
+          submitBehavior="submit"
+          onSubmitEditing={() => confirmRef.current?.focus()}
+          editable={!loading}
+        />
+        <Field
+          ref={confirmRef}
+          label={t.auth.confirmPassword}
+          value={confirmPassword}
+          onChangeText={text => {
+            setConfirmPassword(text);
+            clear('confirm');
+          }}
+          error={errors.confirm}
+          secure
+          autoComplete="new-password"
+          textContentType="newPassword"
+          returnKeyType="go"
+          onSubmitEditing={handleRegister}
+          editable={!loading}
+        />
+      </Animated.View>
 
-            <TextInput
-              style={styles.input}
-              placeholder="Contraseña"
-              placeholderTextColor="#999"
-              value={password}
-              onChangeText={setPassword}
-              secureTextEntry
-            />
-
-            <TextInput
-              style={styles.input}
-              placeholder="Confirmar contraseña"
-              placeholderTextColor="#999"
-              value={confirmPassword}
-              onChangeText={setConfirmPassword}
-              secureTextEntry
-            />
-
-            <TouchableOpacity
-              style={[styles.button, loading && styles.buttonDisabled]}
-              onPress={handleRegister}
-              disabled={loading}
-              accessibilityRole="button">
-              {loading ? (
-                <ActivityIndicator color="#fff" />
-              ) : (
-                <Text style={styles.buttonText}>Crear cuenta</Text>
-              )}
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.linkButton}
-              onPress={() => navigation.goBack()}
-              accessibilityRole="button">
-              <Text style={styles.linkText}>
-                ¿Ya tienes cuenta?{' '}
-                <Text style={styles.linkBold}>Inicia sesión</Text>
-              </Text>
-            </TouchableOpacity>
-          </View>
+      <Animated.View entering={enter()} style={styles.actions}>
+        {errors.form ? (
+          <FormError title={t.auth.registerFailed} message={errors.form} />
+        ) : null}
+        <Button
+          label={t.auth.register}
+          onPress={handleRegister}
+          loading={loading}
+          fullWidth
+        />
+        <View style={styles.footer}>
+          <Text color="inkMuted">{t.auth.haveAccount}</Text>
+          <Button
+            label={t.auth.goLogin}
+            variant="ghost"
+            size="sm"
+            onPress={() => navigation.goBack()}
+            disabled={loading}
+            style={styles.footerButton}
+          />
         </View>
-      </ScrollView>
-    </KeyboardAvoidingView>
+      </Animated.View>
+    </Screen>
   );
 };
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#1a1a2e',
-  },
-  scrollContent: {
-    flexGrow: 1,
-  },
-  content: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 30,
-    paddingVertical: 50,
-  },
-  title: {
-    fontSize: 36,
-    fontWeight: 'bold',
-    color: '#fff',
-    textAlign: 'center',
-    marginBottom: 8,
-  },
-  subtitle: {
-    fontSize: 16,
-    color: '#888',
-    textAlign: 'center',
-    marginBottom: 40,
-  },
-  form: {
-    gap: 16,
-  },
-  input: {
-    backgroundColor: '#16213e',
-    borderRadius: 12,
-    padding: 16,
-    fontSize: 16,
-    color: '#fff',
-    borderWidth: 1,
-    borderColor: '#0f3460',
-  },
-  button: {
-    backgroundColor: '#e94560',
-    borderRadius: 12,
-    padding: 16,
-    alignItems: 'center',
-    marginTop: 10,
-  },
-  buttonDisabled: {
-    opacity: 0.6,
-  },
-  buttonText: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  linkButton: {
-    alignItems: 'center',
-    marginTop: 20,
-  },
-  linkText: {
-    color: '#888',
-    fontSize: 14,
-  },
-  linkBold: {
-    color: '#e94560',
-    fontWeight: '600',
-  },
-});
+const makeStyles = (theme: Theme) =>
+  StyleSheet.create({
+    content: { paddingBottom: theme.space.lg, gap: theme.space.xxl },
+    back: {
+      marginLeft: -12,
+      marginTop: theme.space.xs,
+      marginBottom: -theme.space.md,
+    },
+    heading: { gap: theme.space.sm },
+    form: { gap: theme.space.lg },
+    actions: { gap: theme.space.md },
+    footer: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: theme.space.xs,
+    },
+    footerButton: { paddingHorizontal: theme.space.sm },
+  });

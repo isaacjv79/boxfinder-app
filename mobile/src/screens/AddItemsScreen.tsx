@@ -1,37 +1,54 @@
-import React, {useState, useRef} from 'react';
-import {
-  View,
-  Text,
-  TouchableOpacity,
-  StyleSheet,
-  Image,
-  Alert,
-  ActivityIndicator,
-  ScrollView,
-} from 'react-native';
-import {useRoute, useNavigation, RouteProp} from '@react-navigation/native';
-import {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { StyleSheet, View } from 'react-native';
+import Animated, {
+  FadeOut,
+  useReducedMotion,
+} from 'react-native-reanimated';
+import { RouteProp, useNavigation, useRoute } from '@react-navigation/native';
 import {
   launchCamera,
   launchImageLibrary,
   ImagePickerResponse,
 } from 'react-native-image-picker';
-import {RootStackParamList, Item} from '../types';
-import {api} from '../services/api';
-import {describeApiError} from '../services/errors';
-import {HIT_SLOP} from '../components/hitSlop';
+import {
+  Camera,
+  CloudUpload,
+  Images,
+  ScanSearch,
+  WifiOff,
+} from 'lucide-react-native';
+import { RootNavigation, RootStackParamList } from '../navigation/types';
+import type { Item } from '../types';
+import { api } from '../services/api';
+import { describeApiError } from '../services/errors';
+import { isTempId } from '../services/ids';
+import { Theme, motion, useThemedStyles } from '../theme';
+import { es } from '../i18n/es';
+import {
+  Button,
+  EmptyState,
+  Header,
+  Notice,
+  Screen,
+  Text,
+  exitMs,
+  haptics,
+  layoutTransition,
+  toast,
+  useSyncStatus,
+  errorText,
+} from '../ui';
+import { CaptureButton } from './detail/CaptureButton';
+import { CaptureRow, CaptureRowData, photoArrival } from './detail/CaptureRow';
+
+const detail = es.detail;
 
 type RouteProps = RouteProp<RootStackParamList, 'AddItems'>;
-type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
-interface AddedItem {
-  /** Id local de la fila (no depende de la uri ni del índice). */
-  localId: string;
-  imageUri: string;
-  item?: Item;
-  loading: boolean;
-  error?: string;
-}
+/** Subidas simultáneas: la IA tarda; dos a la vez no satura la red del teléfono. */
+const MAX_PARALLEL = 2;
+/** La subida de una foto de 1024 px es corta; pasado esto, lo que se espera es la IA. */
+const IDENTIFYING_AFTER_MS = 1200;
 
 function pickerErrorMessage(result: ImagePickerResponse): string | null {
   if (!result.errorCode) {
@@ -39,29 +56,112 @@ function pickerErrorMessage(result: ImagePickerResponse): string | null {
   }
   switch (result.errorCode) {
     case 'camera_unavailable':
-      return 'La cámara no está disponible en este dispositivo.';
+      return detail.add.errors.cameraUnavailable;
     case 'permission':
-      return 'BoxFinder no tiene permiso para usar la cámara o la fototeca. Actívalo en Ajustes.';
+      return detail.add.errors.permission;
     default:
-      return result.errorMessage || 'No se pudo obtener la foto.';
+      return result.errorMessage || detail.add.errors.generic;
   }
 }
 
 export const AddItemsScreen: React.FC = () => {
   const route = useRoute<RouteProps>();
-  const navigation = useNavigation<NavigationProp>();
-  const [addedItems, setAddedItems] = useState<AddedItem[]>([]);
-  const [processing, setProcessing] = useState(false);
+  const navigation = useNavigation<RootNavigation>();
+  const styles = useThemedStyles(makeStyles);
+  const reduced = useReducedMotion();
+  const { isOffline } = useSyncStatus();
+  const containerId = route.params.containerId;
+  const tempBox = isTempId(containerId);
+  const canCapture = !isOffline && !tempBox;
+
+  const [rows, setRows] = useState<CaptureRowData[]>([]);
   const nextId = useRef(0);
+  // La foto en base64 se guarda fuera del estado (pesa) y solo hasta que se sube.
+  const photos = useRef(new Map<string, string>());
+  const queue = useRef<string[]>([]);
+  const active = useRef(0);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const updateRow = useCallback(
+    (localId: string, patch: Partial<CaptureRowData>) => {
+      setRows(prev =>
+        prev.map(r => (r.localId === localId ? { ...r, ...patch } : r)),
+      );
+    },
+    [],
+  );
+
+  const upload = useCallback(
+    async (localId: string) => {
+      const base64 = photos.current.get(localId);
+      if (!base64) {
+        return;
+      }
+      updateRow(localId, { status: 'uploading', error: undefined });
+      const timer = setTimeout(() => {
+        setRows(prev =>
+          prev.map(r =>
+            r.localId === localId && r.status === 'uploading'
+              ? { ...r, status: 'identifying' }
+              : r,
+          ),
+        );
+      }, IDENTIFYING_AFTER_MS);
+      try {
+        // api.addItem lleva su propio timeout de subida (60 s).
+        const item = await api.addItem({ containerId, imageBase64: base64 });
+        photos.current.delete(localId);
+        updateRow(localId, { status: 'done', item });
+        if (mounted.current) {
+          haptics.success();
+        }
+      } catch (err: unknown) {
+        updateRow(localId, {
+          status: 'error',
+          error: describeApiError(err).message,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    [containerId, updateRow],
+  );
+
+  const pump = useCallback(() => {
+    while (active.current < MAX_PARALLEL && queue.current.length > 0) {
+      const localId = queue.current.shift() as string;
+      active.current += 1;
+      upload(localId).finally(() => {
+        active.current -= 1;
+        pump();
+      });
+    }
+  }, [upload]);
+
+  const enqueue = (uri: string, base64: string) => {
+    nextId.current += 1;
+    const localId = `row-${nextId.current}`;
+    photos.current.set(localId, base64);
+    // La más nueva arriba, junto a los botones de captura.
+    setRows(prev => [{ localId, imageUri: uri, status: 'queued' }, ...prev]);
+    queue.current.push(localId);
+  };
 
   const showPickerError = (result: ImagePickerResponse) => {
     const message = pickerErrorMessage(result);
     if (message) {
-      Alert.alert('Foto', message);
+      toast.show({ message, tone: 'warning' });
     }
   };
 
-  const handleTakePhoto = async () => {
+  const takePhoto = async () => {
     const result = await launchCamera({
       mediaType: 'photo',
       quality: 0.8,
@@ -70,13 +170,14 @@ export const AddItemsScreen: React.FC = () => {
       includeBase64: true,
     });
     showPickerError(result);
-
-    if (result.assets?.[0]?.base64 && result.assets[0].uri) {
-      await processImage(result.assets[0].uri, result.assets[0].base64);
+    const asset = result.assets?.[0];
+    if (asset?.base64 && asset.uri) {
+      enqueue(asset.uri, asset.base64);
+      pump();
     }
   };
 
-  const handleSelectFromGallery = async () => {
+  const pickFromGallery = async () => {
     const result = await launchImageLibrary({
       mediaType: 'photo',
       quality: 0.8,
@@ -86,314 +187,150 @@ export const AddItemsScreen: React.FC = () => {
       selectionLimit: 5,
     });
     showPickerError(result);
-
-    if (result.assets) {
-      for (const asset of result.assets) {
-        if (asset.base64 && asset.uri) {
-          await processImage(asset.uri, asset.base64);
-        }
+    for (const asset of result.assets ?? []) {
+      if (asset.base64 && asset.uri) {
+        enqueue(asset.uri, asset.base64);
       }
     }
+    pump();
   };
 
-  const updateRow = (localId: string, patch: Partial<AddedItem>) => {
-    setAddedItems(prev =>
-      prev.map(i => (i.localId === localId ? {...i, ...patch} : i)),
-    );
-  };
-
-  const processImage = async (uri: string, base64: string) => {
-    nextId.current += 1;
-    const localId = `row-${nextId.current}`;
-    setAddedItems(prev => [...prev, {localId, imageUri: uri, loading: true}]);
-    setProcessing(true);
-
-    try {
-      const item = await api.addItem({
-        containerId: route.params.containerId,
-        imageBase64: base64,
-      });
-      updateRow(localId, {item, loading: false});
-    } catch (err: unknown) {
-      updateRow(localId, {loading: false, error: describeApiError(err).message});
-    } finally {
-      setProcessing(false);
-    }
-  };
-
-  const handleRemoveItem = async (row: AddedItem) => {
-    if (row.loading) {
+  const retry = (localId: string) => {
+    if (!photos.current.has(localId)) {
       return;
     }
-    if (row.item) {
+    updateRow(localId, { status: 'queued', error: undefined });
+    queue.current.push(localId);
+    pump();
+  };
+
+  const remove = async (row: CaptureRowData) => {
+    if (row.status === 'done' && row.item) {
+      updateRow(row.localId, { status: 'removing' });
       try {
-        await api.deleteItem(row.item.id, row.item.containerId || route.params.containerId);
+        await api.deleteItem(row.item.id, row.item.containerId || containerId);
       } catch (error) {
-        Alert.alert(
-          'No se pudo quitar el artículo',
-          describeApiError(error).message,
-        );
+        updateRow(row.localId, { status: 'done' });
+        toast.show({
+          message: errorText(detail.add.removeFailed, error),
+          tone: 'error',
+        });
         return;
       }
     }
-    setAddedItems(prev => prev.filter(i => i.localId !== row.localId));
+    queue.current = queue.current.filter(id => id !== row.localId);
+    photos.current.delete(row.localId);
+    setRows(prev => prev.filter(r => r.localId !== row.localId));
   };
 
-  const handleDone = () => {
-    const successCount = addedItems.filter(i => i.item).length;
-    if (successCount > 0) {
-      Alert.alert(
-        'Artículos agregados',
-        successCount === 1
-          ? 'Se agregó 1 artículo.'
-          : `Se agregaron ${successCount} artículos.`,
-        [{text: 'OK', onPress: () => navigation.goBack()}],
-      );
-    } else {
-      navigation.goBack();
+  const openItem = (item: Item) => navigation.navigate('EditItem', { item });
+
+  const done = rows.filter(r => r.status === 'done').length;
+  const busy = rows.filter(
+    r =>
+      r.status === 'queued' ||
+      r.status === 'uploading' ||
+      r.status === 'identifying',
+  ).length;
+
+  const finish = () => {
+    if (done > 0) {
+      toast.show({ message: detail.add.added(done), tone: 'success' });
     }
+    navigation.goBack();
   };
+
+  const summary = detail.add.summary(done, busy);
+  const rowLayout = layoutTransition(reduced);
+  const rowExit = FadeOut.duration(exitMs(motion.base));
 
   return (
-    <View style={styles.container}>
-      <View style={styles.header}>
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => navigation.goBack()}
-          hitSlop={HIT_SLOP}
-          accessibilityRole="button"
-          accessibilityLabel="Volver">
-          <Text style={styles.backButtonText}>{'<'}</Text>
-        </TouchableOpacity>
-        <Text style={styles.title}>Agregar artículos</Text>
-        <TouchableOpacity
-          style={styles.doneButton}
-          onPress={handleDone}
-          hitSlop={HIT_SLOP}
-          accessibilityRole="button">
-          <Text style={styles.doneButtonText}>Listo</Text>
-        </TouchableOpacity>
+    <Screen scroll edges={['top', 'bottom']} contentStyle={styles.content}>
+      <Header
+        title={detail.add.title}
+        back
+        size="compact"
+        right={
+          <Button
+            label={detail.add.done}
+            variant="ghost"
+            size="sm"
+            onPress={finish}
+          />
+        }
+      />
+
+      {isOffline ? (
+        <Notice
+          icon={WifiOff}
+          title={detail.add.offlineTitle}
+          message={detail.add.offlineMessage}
+        />
+      ) : tempBox ? (
+        <Notice
+          icon={CloudUpload}
+          title={detail.add.tempTitle}
+          message={detail.add.tempMessage}
+        />
+      ) : null}
+
+      <View style={styles.capture}>
+        <CaptureButton
+          icon={Camera}
+          label={detail.add.camera}
+          hint={detail.add.cameraHint}
+          onPress={takePhoto}
+          primary
+          disabled={!canCapture}
+        />
+        <CaptureButton
+          icon={Images}
+          label={detail.add.gallery}
+          hint={detail.add.galleryHint}
+          onPress={pickFromGallery}
+          disabled={!canCapture}
+        />
       </View>
 
-      <View style={styles.cameraButtons}>
-        <TouchableOpacity
-          style={styles.cameraButton}
-          onPress={handleTakePhoto}
-          disabled={processing}
-          accessibilityRole="button">
-          <Text style={styles.cameraIcon}>📷</Text>
-          <Text style={styles.cameraButtonText}>Tomar foto</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[styles.cameraButton, styles.galleryButton]}
-          onPress={handleSelectFromGallery}
-          disabled={processing}
-          accessibilityRole="button">
-          <Text style={styles.cameraIcon}>🖼️</Text>
-          <Text style={styles.cameraButtonText}>Galería</Text>
-        </TouchableOpacity>
-      </View>
-
-      <Text style={styles.hint}>
-        La IA identificará automáticamente cada artículo
+      <Text
+        variant={summary ? 'mono' : 'caption'}
+        color="inkMuted"
+        accessibilityLiveRegion="polite"
+      >
+        {summary || detail.add.intro}
       </Text>
 
-      <ScrollView style={styles.itemsList}>
-        {addedItems.map(item => (
-          <View key={item.localId} style={styles.addedItem}>
-            <Image source={{uri: item.imageUri}} style={styles.itemImage} />
-            <View style={styles.itemInfo}>
-              {item.loading ? (
-                <View style={styles.loadingContainer}>
-                  <ActivityIndicator size="small" color="#e94560" />
-                  <Text style={styles.loadingText}>Analizando con IA...</Text>
-                </View>
-              ) : item.error ? (
-                <Text style={styles.errorText}>{item.error}</Text>
-              ) : item.item ? (
-                <>
-                  <Text style={styles.itemName}>{item.item.name}</Text>
-                  {!!item.item.category && (
-                    <Text style={styles.itemCategory}>{item.item.category}</Text>
-                  )}
-                  {item.item.aiConfidence != null && item.item.aiConfidence > 0 && (
-                    <Text style={styles.confidence}>
-                      Confianza: {Math.round(item.item.aiConfidence * 100)}%
-                    </Text>
-                  )}
-                </>
-              ) : null}
-            </View>
-            <TouchableOpacity
-              style={[styles.removeButton, item.loading && styles.removeButtonDisabled]}
-              onPress={() => handleRemoveItem(item)}
-              disabled={item.loading}
-              hitSlop={HIT_SLOP}
-              accessibilityRole="button"
-              accessibilityLabel="Quitar artículo"
-              accessibilityState={{disabled: item.loading}}>
-              <Text style={styles.removeButtonText}>x</Text>
-            </TouchableOpacity>
-          </View>
-        ))}
-      </ScrollView>
-
-      {addedItems.length === 0 && (
-        <View style={styles.emptyState}>
-          <Text style={styles.emptyIcon}>📦</Text>
-          <Text style={styles.emptyText}>
-            Toma fotos de los artículos que quieres guardar
-          </Text>
+      {rows.length === 0 ? (
+        <EmptyState
+          icon={ScanSearch}
+          title={detail.add.emptyTitle}
+          message={detail.add.emptyMessage}
+        />
+      ) : (
+        <View>
+          {rows.map(row => (
+            <Animated.View
+              key={row.localId}
+              entering={photoArrival(reduced)}
+              exiting={rowExit}
+              layout={rowLayout}
+            >
+              <CaptureRow
+                row={row}
+                onRetry={retry}
+                onRemove={remove}
+                onOpen={openItem}
+              />
+            </Animated.View>
+          ))}
         </View>
       )}
-    </View>
+    </Screen>
   );
 };
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#1a1a2e',
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    padding: 20,
-    paddingTop: 60,
-    backgroundColor: '#16213e',
-  },
-  backButton: {
-    width: 40,
-    height: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  backButtonText: {
-    color: '#fff',
-    fontSize: 24,
-    fontWeight: 'bold',
-  },
-  title: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  doneButton: {
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-  },
-  doneButtonText: {
-    color: '#e94560',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  cameraButtons: {
-    flexDirection: 'row',
-    padding: 20,
-    gap: 16,
-  },
-  cameraButton: {
-    flex: 1,
-    backgroundColor: '#e94560',
-    borderRadius: 12,
-    padding: 20,
-    alignItems: 'center',
-  },
-  galleryButton: {
-    backgroundColor: '#0f3460',
-  },
-  cameraIcon: {
-    fontSize: 32,
-    marginBottom: 8,
-  },
-  cameraButtonText: {
-    color: '#fff',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  hint: {
-    color: '#888',
-    textAlign: 'center',
-    marginBottom: 20,
-  },
-  itemsList: {
-    flex: 1,
-    paddingHorizontal: 20,
-  },
-  addedItem: {
-    flexDirection: 'row',
-    backgroundColor: '#16213e',
-    borderRadius: 12,
-    overflow: 'hidden',
-    marginBottom: 12,
-  },
-  itemImage: {
-    width: 80,
-    height: 80,
-    backgroundColor: '#0f3460',
-  },
-  itemInfo: {
-    flex: 1,
-    padding: 12,
-    justifyContent: 'center',
-  },
-  loadingContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  loadingText: {
-    color: '#888',
-    marginLeft: 8,
-    fontSize: 12,
-  },
-  itemName: {
-    color: '#fff',
-    fontSize: 14,
-    fontWeight: '600',
-    marginBottom: 4,
-  },
-  itemCategory: {
-    color: '#e94560',
-    fontSize: 12,
-    marginBottom: 2,
-  },
-  confidence: {
-    color: '#888',
-    fontSize: 10,
-  },
-  errorText: {
-    color: '#e94560',
-    fontSize: 12,
-  },
-  removeButton: {
-    width: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  removeButtonDisabled: {
-    opacity: 0.3,
-  },
-  removeButtonText: {
-    color: '#888',
-    fontSize: 18,
-    fontWeight: 'bold',
-  },
-  emptyState: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingBottom: 100,
-  },
-  emptyIcon: {
-    fontSize: 64,
-    marginBottom: 16,
-  },
-  emptyText: {
-    color: '#888',
-    fontSize: 16,
-    textAlign: 'center',
-    paddingHorizontal: 40,
-  },
-});
+const makeStyles = (t: Theme) =>
+  StyleSheet.create({
+    content: { gap: t.space.lg, paddingBottom: t.space.xxxl },
+    capture: { flexDirection: 'row', gap: t.space.md },
+  });

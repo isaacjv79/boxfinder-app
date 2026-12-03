@@ -1,55 +1,72 @@
-import React, {useState, useEffect} from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  View,
-  Text,
-  TextInput,
-  TouchableOpacity,
-  StyleSheet,
-  Image,
   ScrollView,
-  Alert,
-  ActivityIndicator,
-  KeyboardAvoidingView,
-  Platform,
+  StyleSheet,
   Switch,
+  View,
+  useWindowDimensions,
 } from 'react-native';
-import {useRoute, useNavigation, RouteProp} from '@react-navigation/native';
-import {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import {RootStackParamList, UpdateItemDto} from '../types';
-import {api} from '../services/api';
-import {describeApiError} from '../services/errors';
-import {HIT_SLOP} from '../components/hitSlop';
+import Animated, { FadeIn } from 'react-native-reanimated';
+import { RouteProp, useNavigation, useRoute } from '@react-navigation/native';
+import {
+  Box,
+  HandHelping,
+  ImageOff,
+  Plus,
+  WifiOff,
+  X,
+} from 'lucide-react-native';
+import { RootNavigation, RootStackParamList } from '../navigation/types';
+import type { UpdateItemDto } from '../types';
+import { api, isFromCache } from '../services/api';
+import { Theme, motion, useTheme, useThemedStyles, TOUCH_MIN } from '../theme';
+import { es } from '../i18n/es';
+import {
+  Button,
+  Chip,
+  Field,
+  Header,
+  HoldToConfirm,
+  IconButton,
+  Screen,
+  Skeleton,
+  Text,
+  haptics,
+  toast,
+  useSyncStatus,
+  formatLocation,
+  Notice,
+  errorText,
+} from '../ui';
+import {
+  BottomBar,
+  confidencePct,
+  useBottomBarSpace,
+} from './detail/shared';
+import { itemThumb } from './items';
+
+const detail = es.detail;
 
 type RouteProps = RouteProp<RootStackParamList, 'EditItem'>;
-type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
-const CATEGORIES = [
-  'ropa',
-  'decoracion',
-  'herramientas',
-  'electronica',
-  'libros',
-  'juguetes',
-  'cocina',
-  'documentos',
-  'deportes',
-  'jardin',
-  'otro',
-];
-
-// Etiqueta visible; el valor guardado no cambia.
-const CATEGORY_LABELS: Record<string, string> = {
-  decoracion: 'decoración',
-  electronica: 'electrónica',
-  jardin: 'jardín',
-};
+const CATEGORIES = Object.keys(detail.item.categories);
 
 const normalize = (value: string | null | undefined) => (value ?? '').trim();
 
+/** Proporción de la foto, acotada para que una panorámica o un retrato extremo no rompan la pantalla. */
+const clampRatio = (r: number) => Math.min(Math.max(r, 0.75), 2);
+
+type Errors = { name?: string; borrowedTo?: string; loan?: string };
+
 export const EditItemScreen: React.FC = () => {
   const route = useRoute<RouteProps>();
-  const navigation = useNavigation<NavigationProp>();
-  const {item} = route.params;
+  const navigation = useNavigation<RootNavigation>();
+  const styles = useThemedStyles(makeStyles);
+  const theme = useTheme();
+  const { width } = useWindowDimensions();
+  const bottomSpace = useBottomBarSpace();
+  const { isOffline } = useSyncStatus();
+  const { item } = route.params;
 
   const [name, setName] = useState(item.name);
   const [description, setDescription] = useState(item.description || '');
@@ -57,18 +74,22 @@ export const EditItemScreen: React.FC = () => {
   const [tags, setTags] = useState<string[]>(item.aiTags || []);
   const [newTag, setNewTag] = useState('');
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [errors, setErrors] = useState<Errors>({});
 
-  // Borrowed state
+  // Préstamo
   const [isBorrowed, setIsBorrowed] = useState(item.isBorrowed || false);
   const [borrowedTo, setBorrowedTo] = useState(item.borrowedTo || '');
   const [borrowedNote, setBorrowedNote] = useState(item.borrowedNote || '');
 
   // La lista trae la miniatura; la foto completa solo con GET /items/:id.
-  const [imageUri, setImageUri] = useState(item.thumbnailUrl || item.imageUrl || '');
+  const [imageUri, setImageUri] = useState(itemThumb(item));
   const [loadingImage, setLoadingImage] = useState(false);
+  const [ratio, setRatio] = useState(4 / 3);
 
   useEffect(() => {
-    const needsFull = item.hasFullImage || !(item.imageUrl || item.thumbnailUrl);
+    const needsFull =
+      item.hasFullImage || !(item.imageUrl || item.thumbnailUrl);
     if (!needsFull) {
       return;
     }
@@ -94,57 +115,119 @@ export const EditItemScreen: React.FC = () => {
     };
   }, [item.id, item.hasFullImage, item.imageUrl, item.thumbnailUrl]);
 
-  const handleSave = async () => {
-    if (!name.trim()) {
-      Alert.alert('Error', 'El nombre es requerido');
-      return;
-    }
+  // Estado del préstamo ya guardado en el servidor. Se actualiza tras guardarlo
+  // para que un reintento (si `updateItem` falló) no vuelva a prestar.
+  const savedLoan = useRef({
+    isBorrowed: !!item.isBorrowed,
+    borrowedTo: item.borrowedTo,
+    borrowedNote: item.borrowedNote,
+  });
+  const loanSaved = useRef(false);
 
+  /** Qué hay que hacer con el préstamo ('' y null cuentan igual). */
+  const loanAction = (): 'borrow' | 'return' | null => {
+    const base = savedLoan.current;
+    const wasBorrowed = base.isBorrowed;
+    if (isBorrowed) {
+      const changed =
+        !wasBorrowed ||
+        normalize(borrowedTo) !== normalize(base.borrowedTo) ||
+        normalize(borrowedNote) !== normalize(base.borrowedNote);
+      return changed ? 'borrow' : null;
+    }
+    return wasBorrowed ? 'return' : null;
+  };
+
+  const handleSave = async () => {
+    const found: Errors = {};
+    if (!name.trim()) {
+      found.name = detail.item.errors.nameRequired;
+    }
     if (isBorrowed && !borrowedTo.trim()) {
-      Alert.alert('Error', 'Indica a quién se prestó el artículo');
+      found.borrowedTo = detail.item.errors.borrowedToRequired;
+    }
+    const loan = loanAction();
+    // Bug 2: el préstamo solo se guarda con red. Se avisa y NO se guarda nada,
+    // para no dejar el artículo a medias.
+    if (loan && isOffline) {
+      found.loan = detail.item.loanBlocked;
+    }
+    setErrors(found);
+    if (found.name || found.borrowedTo || found.loan) {
+      haptics.warning();
+      if (found.loan) {
+        toast.show({ message: detail.item.loanBlocked, tone: 'warning' });
+      }
       return;
     }
 
     setSaving(true);
     try {
-      // Update item details
+      // Primero el préstamo (exige red): si falla, no se ha tocado nada más.
+      if (loan === 'borrow') {
+        await api.borrowItem(item.id, {
+          isBorrowed: true,
+          borrowedTo: normalize(borrowedTo),
+          // '' borra la nota; undefined la dejaría igual en el servidor.
+          borrowedNote: normalize(borrowedNote),
+        });
+        savedLoan.current = {
+          isBorrowed: true,
+          borrowedTo: normalize(borrowedTo),
+          borrowedNote: normalize(borrowedNote),
+        };
+        loanSaved.current = true;
+      } else if (loan === 'return') {
+        await api.returnItem(item.id);
+        savedLoan.current = {
+          isBorrowed: false,
+          borrowedTo: null,
+          borrowedNote: null,
+        };
+        loanSaved.current = true;
+      }
+
       const updateData: UpdateItemDto = {
         name: name.trim(),
-        description: description.trim() || undefined,
+        // Bug 1: '' vacía la descripción (undefined la dejaba igual).
+        description: description.trim(),
         category,
         aiTags: tags,
       };
-      await api.updateItem(item.id, updateData);
+      const updated = await api.updateItem(item.id, updateData);
 
-      // Préstamo: solo si cambió algo ('' y null cuentan igual)
-      const wasBorrowed = !!item.isBorrowed;
-      if (isBorrowed) {
-        const loanChanged =
-          !wasBorrowed ||
-          normalize(borrowedTo) !== normalize(item.borrowedTo) ||
-          normalize(borrowedNote) !== normalize(item.borrowedNote);
-        if (loanChanged) {
-          await api.borrowItem(item.id, {
-            isBorrowed: true,
-            borrowedTo: normalize(borrowedTo),
-            // '' borra la nota; undefined la dejaría igual en el servidor.
-            borrowedNote: normalize(borrowedNote),
-          });
-        }
-      } else if (wasBorrowed) {
-        await api.returnItem(item.id);
-      }
-
-      Alert.alert('Listo', 'Artículo actualizado', [
-        {text: 'OK', onPress: () => navigation.goBack()},
-      ]);
-    } catch (error) {
-      Alert.alert(
-        'No se pudo actualizar el artículo',
-        describeApiError(error).message,
+      haptics.success();
+      toast.show(
+        isFromCache(updated)
+          ? { message: detail.item.savedOffline, tone: 'neutral' }
+          : { message: detail.item.saved, tone: 'success' },
       );
+      navigation.goBack();
+    } catch (error) {
+      haptics.warning();
+      toast.show({
+        message: loanSaved.current
+          ? errorText(detail.item.loanSavedRestFailed, error)
+          : errorText(detail.item.saveFailed, error),
+        tone: 'error',
+      });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    setDeleting(true);
+    try {
+      await api.deleteItem(item.id, item.containerId);
+      toast.show({ message: detail.item.deleted, tone: 'success' });
+      navigation.goBack();
+    } catch (error) {
+      toast.show({
+        message: errorText(detail.item.deleteFailed, error),
+        tone: 'error',
+      });
+      setDeleting(false);
     }
   };
 
@@ -152,423 +235,325 @@ export const EditItemScreen: React.FC = () => {
     const tag = newTag.trim().toLowerCase();
     if (tag && !tags.includes(tag)) {
       setTags([...tags, tag]);
-      setNewTag('');
     }
+    setNewTag('');
   };
 
   const removeTag = (tagToRemove: string) => {
-    setTags(tags.filter(t => t !== tagToRemove));
+    setTags(tags.filter(tg => tg !== tagToRemove));
   };
 
+  const categories = CATEGORIES.includes(category)
+    ? CATEGORIES
+    : [...CATEGORIES, category];
+  const pct = confidencePct(item);
+  const borrowedSince = item.borrowedAt
+    ? new Date(item.borrowedAt).toLocaleDateString('es-MX', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      })
+    : null;
+
   return (
-    <KeyboardAvoidingView
-      style={styles.container}
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-      {/* Header */}
-      <View style={styles.header}>
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => navigation.goBack()}
-          hitSlop={HIT_SLOP}
-          accessibilityRole="button"
-          accessibilityLabel="Volver">
-          <Text style={styles.backButtonText}>{'<'}</Text>
-        </TouchableOpacity>
-        <Text style={styles.headerTitle}>Editar artículo</Text>
-        <TouchableOpacity
-          style={[styles.saveButton, saving && styles.saveButtonDisabled]}
-          onPress={handleSave}
-          disabled={saving}
-          accessibilityRole="button"
-          accessibilityLabel="Guardar">
-          {saving ? (
-            <ActivityIndicator size="small" color="#fff" />
-          ) : (
-            <Text style={styles.saveButtonText}>Guardar</Text>
-          )}
-        </TouchableOpacity>
+    <Screen keyboard padded={false}>
+      <View style={styles.headerPad}>
+        <Header title={detail.item.title} back size="compact" />
       </View>
 
-      <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
-        {/* Item Image */}
-        <View style={styles.imageContainer}>
+      <ScrollView
+        style={styles.fill}
+        contentContainerStyle={{ paddingBottom: bottomSpace }}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
+      >
+        {/* Foto a ancho completo con su proporción real */}
+        <View style={[styles.photo, { width, aspectRatio: ratio }]}>
           {imageUri ? (
-            <Image source={{uri: imageUri}} style={styles.itemImage} />
+            <Animated.Image
+              key={imageUri}
+              entering={FadeIn.duration(motion.base).easing(motion.easeOut)}
+              source={{ uri: imageUri }}
+              style={styles.fill}
+              resizeMode="contain"
+              accessibilityLabel={detail.item.photoA11y(item.name)}
+              accessibilityIgnoresInvertColors
+              onLoad={e => {
+                const { width: w, height: h } = e.nativeEvent.source;
+                if (w > 0 && h > 0) {
+                  setRatio(clampRatio(w / h));
+                }
+              }}
+            />
+          ) : loadingImage ? (
+            <Skeleton height={width / ratio} radius={0} />
           ) : (
-            <View style={[styles.itemImage, styles.imagePlaceholder]}>
-              {!loadingImage && <Text style={styles.placeholderIcon}>📷</Text>}
-            </View>
-          )}
-          {loadingImage && (
-            <View style={styles.imageLoading}>
-              <ActivityIndicator color="#fff" />
-            </View>
-          )}
-          {item.aiConfidence != null && item.aiConfidence > 0 && (
-            <View style={styles.confidenceBadge}>
-              <Text style={styles.confidenceText}>
-                IA: {Math.round(item.aiConfidence * 100)}%
+            <View
+              style={styles.noPhoto}
+              accessible
+              accessibilityLabel={detail.item.noPhoto}
+            >
+              <ImageOff
+                size={32}
+                color={theme.colors.inkFaint}
+                strokeWidth={1.75}
+              />
+              <Text variant="caption" color="inkMuted">
+                {detail.item.noPhoto}
               </Text>
             </View>
           )}
+          {pct != null ? (
+            <View style={styles.badge}>
+              <Text variant="mono">{detail.item.confidence(pct)}</Text>
+            </View>
+          ) : null}
         </View>
 
-        {/* Name Input */}
-        <View style={styles.inputGroup}>
-          <Text style={styles.label}>Nombre *</Text>
-          <TextInput
-            style={styles.input}
+        <View style={styles.form}>
+          <Field
+            label={detail.item.name}
+            placeholder={detail.item.namePlaceholder}
             value={name}
-            onChangeText={setName}
-            placeholder="Nombre del artículo"
-            placeholderTextColor="#666"
+            onChangeText={text => {
+              setName(text);
+              if (errors.name) {
+                setErrors(e => ({ ...e, name: undefined }));
+              }
+            }}
+            error={errors.name}
+            returnKeyType="next"
           />
-        </View>
-
-        {/* Description Input */}
-        <View style={styles.inputGroup}>
-          <Text style={styles.label}>Descripción</Text>
-          <TextInput
-            style={[styles.input, styles.textArea]}
+          <Field
+            label={detail.item.description}
+            placeholder={detail.item.descriptionPlaceholder}
             value={description}
             onChangeText={setDescription}
-            placeholder="Descripción del artículo"
-            placeholderTextColor="#666"
             multiline
-            numberOfLines={3}
+          />
+
+          <View style={styles.group}>
+            <Text variant="label">{detail.item.category}</Text>
+            <View style={styles.chips}>
+              {categories.map(cat => (
+                <Chip
+                  key={cat}
+                  label={detail.item.categories[cat] ?? cat}
+                  selected={category === cat}
+                  onPress={() => setCategory(cat)}
+                />
+              ))}
+            </View>
+          </View>
+
+          <View style={styles.group}>
+            <Text variant="label">{detail.item.tags}</Text>
+            <Text variant="caption" color="inkMuted">
+              {detail.item.tagsHint}
+            </Text>
+            {tags.length > 0 ? (
+              <View style={styles.chips}>
+                {tags.map(tag => (
+                  <Chip
+                    key={tag}
+                    label={tag}
+                    icon={X}
+                    onPress={() => removeTag(tag)}
+                    accessibilityLabel={detail.item.removeTag(tag)}
+                  />
+                ))}
+              </View>
+            ) : (
+              <Text variant="caption" color="inkMuted">
+                {detail.item.noTags}
+              </Text>
+            )}
+            <View style={styles.addTag}>
+              <Field
+                label={detail.item.newTag}
+                placeholder={detail.item.newTagPlaceholder}
+                value={newTag}
+                onChangeText={setNewTag}
+                onSubmitEditing={addTag}
+                returnKeyType="done"
+                autoCapitalize="none"
+                style={styles.fill}
+              />
+              <IconButton
+                icon={Plus}
+                accessibilityLabel={detail.item.addTag}
+                onPress={addTag}
+                variant="tonal"
+                disabled={!newTag.trim()}
+                style={styles.addTagButton}
+              />
+            </View>
+          </View>
+
+          {/* Préstamo: sección propia */}
+          <View style={styles.loan}>
+            <View style={styles.loanHead}>
+              <HandHelping
+                size={22}
+                color={theme.colors.ink}
+                strokeWidth={1.75}
+              />
+              <View style={styles.fill}>
+                <Text variant="heading">{detail.item.loan}</Text>
+                <Text variant="caption" color="inkMuted">
+                  {detail.item.loanHint}
+                </Text>
+              </View>
+              <Switch
+                value={isBorrowed}
+                onValueChange={value => {
+                  haptics.selection();
+                  setIsBorrowed(value);
+                  setErrors(e => ({
+                    ...e,
+                    loan: undefined,
+                    borrowedTo: undefined,
+                  }));
+                }}
+                accessibilityLabel={detail.item.loanSwitch}
+                trackColor={{
+                  false: theme.colors.line,
+                  true: theme.colors.accent,
+                }}
+                thumbColor={theme.colors.surface}
+                ios_backgroundColor={theme.colors.line}
+              />
+            </View>
+
+            {isOffline ? (
+              <Notice icon={WifiOff} title={detail.item.loanOffline} />
+            ) : null}
+            {errors.loan ? (
+              <Text
+                variant="caption"
+                color="danger"
+                accessibilityLiveRegion="polite"
+              >
+                {errors.loan}
+              </Text>
+            ) : null}
+
+            {isBorrowed ? (
+              <View style={styles.loanFields}>
+                <Field
+                  label={detail.item.borrowedTo}
+                  placeholder={detail.item.borrowedToPlaceholder}
+                  value={borrowedTo}
+                  onChangeText={text => {
+                    setBorrowedTo(text);
+                    if (errors.borrowedTo) {
+                      setErrors(e => ({ ...e, borrowedTo: undefined }));
+                    }
+                  }}
+                  error={errors.borrowedTo}
+                  autoCapitalize="words"
+                />
+                <Field
+                  label={detail.item.borrowedNote}
+                  placeholder={detail.item.borrowedNotePlaceholder}
+                  value={borrowedNote}
+                  onChangeText={setBorrowedNote}
+                  multiline
+                />
+                {borrowedSince && item.isBorrowed ? (
+                  <Text variant="mono" color="inkMuted">
+                    {detail.item.borrowedSince(borrowedSince)}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+
+          <View style={styles.location} accessible>
+            <Box size={20} color={theme.colors.inkMuted} strokeWidth={1.75} />
+            <Text variant="label" color="inkMuted">
+              {detail.item.location}
+            </Text>
+            <Text variant="label" style={styles.fill} numberOfLines={1}>
+              {item.containerName}
+            </Text>
+            {item.containerLocation ? (
+              <Text variant="mono" color="inkMuted">
+                {formatLocation(item.containerLocation)}
+              </Text>
+            ) : null}
+          </View>
+
+          <HoldToConfirm
+            label={detail.item.holdToDelete}
+            onConfirm={handleDelete}
+            disabled={deleting || saving}
           />
         </View>
-
-        {/* Category Selector */}
-        <View style={styles.inputGroup}>
-          <Text style={styles.label}>Categoría</Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={styles.categoryScroll}>
-            {CATEGORIES.map(cat => (
-              <TouchableOpacity
-                key={cat}
-                style={[
-                  styles.categoryChip,
-                  category === cat && styles.categoryChipActive,
-                ]}
-                onPress={() => setCategory(cat)}
-                accessibilityRole="button"
-                accessibilityState={{selected: category === cat}}>
-                <Text
-                  style={[
-                    styles.categoryChipText,
-                    category === cat && styles.categoryChipTextActive,
-                  ]}>
-                  {CATEGORY_LABELS[cat] ?? cat}
-                </Text>
-              </TouchableOpacity>
-            ))}
-          </ScrollView>
-        </View>
-
-        {/* Tags Editor */}
-        <View style={styles.inputGroup}>
-          <Text style={styles.label}>Etiquetas (para búsqueda)</Text>
-          <View style={styles.tagsContainer}>
-            {tags.map(tag => (
-              <TouchableOpacity
-                key={tag}
-                style={styles.tag}
-                onPress={() => removeTag(tag)}
-                accessibilityRole="button"
-                accessibilityLabel={`Quitar etiqueta ${tag}`}>
-                <Text style={styles.tagText}>{tag}</Text>
-                <Text style={styles.tagRemove}>x</Text>
-              </TouchableOpacity>
-            ))}
-          </View>
-          <View style={styles.addTagContainer}>
-            <TextInput
-              style={[styles.input, styles.tagInput]}
-              value={newTag}
-              onChangeText={setNewTag}
-              placeholder="Nueva etiqueta..."
-              placeholderTextColor="#666"
-              onSubmitEditing={addTag}
-              returnKeyType="done"
-            />
-            <TouchableOpacity
-              style={styles.addTagButton}
-              onPress={addTag}
-              accessibilityRole="button"
-              accessibilityLabel="Agregar etiqueta">
-              <Text style={styles.addTagButtonText}>+</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        {/* Borrowed Section */}
-        <View style={styles.borrowedSection}>
-          <View style={styles.borrowedHeader}>
-            <Text style={styles.label}>Prestado</Text>
-            <Switch
-              value={isBorrowed}
-              onValueChange={setIsBorrowed}
-              trackColor={{false: '#0f3460', true: '#e94560'}}
-              thumbColor={isBorrowed ? '#fff' : '#888'}
-            />
-          </View>
-
-          {isBorrowed && (
-            <>
-              <TextInput
-                style={styles.input}
-                value={borrowedTo}
-                onChangeText={setBorrowedTo}
-                placeholder="Nombre de la persona"
-                placeholderTextColor="#666"
-              />
-              <TextInput
-                style={[styles.input, styles.noteInput]}
-                value={borrowedNote}
-                onChangeText={setBorrowedNote}
-                placeholder="Nota (opcional)"
-                placeholderTextColor="#666"
-              />
-              {!!item.borrowedAt && (
-                <Text style={styles.borrowedDate}>
-                  Prestado el: {new Date(item.borrowedAt).toLocaleDateString()}
-                </Text>
-              )}
-            </>
-          )}
-        </View>
-
-        {/* Location Info (read-only) */}
-        <View style={styles.infoSection}>
-          <Text style={styles.infoLabel}>Ubicación</Text>
-          <Text style={styles.infoValue}>
-            {item.containerName} ({item.containerLocation})
-          </Text>
-        </View>
-
-        <View style={styles.bottomPadding} />
       </ScrollView>
-    </KeyboardAvoidingView>
+
+      <BottomBar>
+        <Button
+          label={detail.item.save}
+          loading={saving}
+          loadingLabel={detail.item.saving}
+          disabled={deleting}
+          onPress={handleSave}
+          fullWidth
+        />
+      </BottomBar>
+    </Screen>
   );
 };
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#1a1a2e',
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    padding: 20,
-    paddingTop: 60,
-    backgroundColor: '#16213e',
-  },
-  backButton: {
-    width: 40,
-    height: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  backButtonText: {
-    color: '#fff',
-    fontSize: 24,
-    fontWeight: 'bold',
-  },
-  headerTitle: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  saveButton: {
-    backgroundColor: '#e94560',
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 8,
-    minWidth: 80,
-    alignItems: 'center',
-  },
-  saveButtonDisabled: {
-    opacity: 0.6,
-  },
-  saveButtonText: {
-    color: '#fff',
-    fontWeight: '600',
-  },
-  content: {
-    flex: 1,
-    padding: 20,
-  },
-  imageContainer: {
-    alignItems: 'center',
-    marginBottom: 24,
-    position: 'relative',
-  },
-  itemImage: {
-    width: 200,
-    height: 200,
-    borderRadius: 12,
-    backgroundColor: '#0f3460',
-  },
-  imagePlaceholder: {
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  placeholderIcon: {
-    fontSize: 40,
-    opacity: 0.5,
-  },
-  imageLoading: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: 0,
-    right: 0,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  confidenceBadge: {
-    position: 'absolute',
-    bottom: -10,
-    backgroundColor: '#0f3460',
-    paddingHorizontal: 12,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  confidenceText: {
-    color: '#888',
-    fontSize: 12,
-  },
-  inputGroup: {
-    marginBottom: 20,
-  },
-  label: {
-    color: '#fff',
-    fontSize: 14,
-    fontWeight: '600',
-    marginBottom: 8,
-  },
-  input: {
-    backgroundColor: '#16213e',
-    borderRadius: 12,
-    padding: 16,
-    color: '#fff',
-    fontSize: 16,
-  },
-  textArea: {
-    minHeight: 80,
-    textAlignVertical: 'top',
-  },
-  categoryScroll: {
-    flexDirection: 'row',
-  },
-  categoryChip: {
-    backgroundColor: '#16213e',
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 20,
-    marginRight: 8,
-    borderWidth: 1,
-    borderColor: '#0f3460',
-  },
-  categoryChipActive: {
-    backgroundColor: '#e94560',
-    borderColor: '#e94560',
-  },
-  categoryChipText: {
-    color: '#888',
-    fontSize: 14,
-  },
-  categoryChipTextActive: {
-    color: '#fff',
-    fontWeight: '600',
-  },
-  tagsContainer: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    marginBottom: 12,
-  },
-  tag: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#0f3460',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 16,
-    marginRight: 8,
-    marginBottom: 8,
-  },
-  tagText: {
-    color: '#fff',
-    fontSize: 14,
-    marginRight: 6,
-  },
-  tagRemove: {
-    color: '#e94560',
-    fontSize: 14,
-    fontWeight: 'bold',
-  },
-  addTagContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  tagInput: {
-    flex: 1,
-    marginRight: 12,
-  },
-  addTagButton: {
-    backgroundColor: '#0f3460',
-    width: 48,
-    height: 48,
-    borderRadius: 12,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  addTagButtonText: {
-    color: '#fff',
-    fontSize: 24,
-    fontWeight: 'bold',
-  },
-  infoSection: {
-    backgroundColor: '#16213e',
-    padding: 16,
-    borderRadius: 12,
-    marginBottom: 20,
-  },
-  infoLabel: {
-    color: '#888',
-    fontSize: 12,
-    marginBottom: 4,
-  },
-  infoValue: {
-    color: '#fff',
-    fontSize: 16,
-  },
-  borrowedSection: {
-    backgroundColor: '#16213e',
-    padding: 16,
-    borderRadius: 12,
-    marginBottom: 20,
-  },
-  borrowedHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  noteInput: {
-    marginTop: 12,
-  },
-  borrowedDate: {
-    color: '#888',
-    fontSize: 12,
-    marginTop: 8,
-  },
-  bottomPadding: {
-    height: 40,
-  },
-});
+const makeStyles = (t: Theme) =>
+  StyleSheet.create({
+    fill: { flex: 1 },
+    headerPad: { paddingHorizontal: t.space.screen },
+    photo: {
+      backgroundColor: t.colors.surfaceSunken,
+      overflow: 'hidden',
+    },
+    noPhoto: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: t.space.sm,
+    },
+    badge: {
+      position: 'absolute',
+      left: t.space.screen,
+      bottom: t.space.md,
+      paddingHorizontal: t.space.sm,
+      paddingVertical: t.space.xs,
+      borderRadius: t.radius.chip,
+      backgroundColor: t.colors.surface,
+      borderWidth: 1,
+      borderColor: t.colors.line,
+    },
+    form: {
+      paddingHorizontal: t.space.screen,
+      paddingTop: t.space.xl,
+      gap: t.space.xl,
+    },
+    group: { gap: t.space.sm },
+    chips: { flexDirection: 'row', flexWrap: 'wrap', gap: t.space.sm },
+    addTag: { flexDirection: 'row', alignItems: 'flex-end', gap: t.space.sm },
+    addTagButton: { width: 52, height: 52 },
+    loan: {
+      gap: t.space.md,
+      padding: t.space.lg,
+      borderRadius: t.radius.card,
+      borderWidth: 1,
+      borderColor: t.colors.line,
+      backgroundColor: t.colors.surface,
+    },
+    loanHead: { flexDirection: 'row', alignItems: 'center', gap: t.space.md },
+    loanFields: { gap: t.space.lg },
+    location: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: t.space.sm,
+      minHeight: TOUCH_MIN,
+    },
+  });

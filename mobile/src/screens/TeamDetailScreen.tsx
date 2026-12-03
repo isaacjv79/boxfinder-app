@@ -1,44 +1,91 @@
-import React, {useState, useCallback, useRef} from 'react';
+import React, { useCallback, useRef, useState } from 'react';
+import { RefreshControl, StyleSheet, View } from 'react-native';
+import Animated from 'react-native-reanimated';
 import {
-  View,
+  RouteProp,
+  useFocusEffect,
+  useNavigation,
+  useRoute,
+} from '@react-navigation/native';
+import {
+  CircleAlert,
+  Trash2,
+  UserMinus,
+  UserPlus,
+} from 'lucide-react-native';
+import { TeamMember, TeamWithMembers } from '../types';
+import { RootNavigation, RootStackParamList } from '../navigation/types';
+import { api } from '../services/api';
+import { describeApiError } from '../services/errors';
+import { useStore } from '../store/useStore';
+import { es, t as common } from '../i18n/es';
+import { Theme, useTheme, useThemedStyles } from '../theme';
+import {
+  Button,
+  Chip,
+  EmptyState,
+  Field,
+  Header,
+  OfflineNote,
+  HoldToConfirm,
+  IconButton,
+  Screen,
+  Sheet,
+  Skeleton,
   Text,
-  StyleSheet,
-  FlatList,
-  TouchableOpacity,
-  TextInput,
-  Alert,
-  ActivityIndicator,
-  RefreshControl,
-  Modal,
-} from 'react-native';
-import {useRoute, useNavigation, RouteProp, useFocusEffect} from '@react-navigation/native';
-import {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import {RootStackParamList, TeamWithMembers, TeamMember} from '../types';
-import {api} from '../services/api';
-import {describeApiError} from '../services/errors';
-import {HIT_SLOP} from '../components/hitSlop';
+  useStagger,
+  haptics,
+  toast,
+  useSyncStatus,
+  errorText,
+  joinError,
+  isEmail,
+} from '../ui';
+import { Avatar } from './people/Avatar';
+import { canDeleteTeam, canRemoveMember } from './people/teamPermissions';
 
-const initial = (value: string | null | undefined) =>
-  (value?.trim() || '?').charAt(0).toUpperCase();
+const people = es.people;
 
-type RouteProps = RouteProp<RootStackParamList, 'TeamDetail'>;
-type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
+const t = people.teamDetail;
+
+const roleLabel = (role: string) =>
+  role === 'admin'
+    ? t.roleAdmin
+    : role === 'viewer'
+    ? t.roleViewer
+    : t.roleMember;
+
+const memberName = (m: TeamMember) =>
+  m.userName?.trim() || m.userEmail || t.noName;
 
 export const TeamDetailScreen: React.FC = () => {
-  const route = useRoute<RouteProps>();
-  const navigation = useNavigation<NavigationProp>();
-  const {teamId} = route.params;
+  const theme = useTheme();
+  const styles = useThemedStyles(makeStyles);
+  const route = useRoute<RouteProp<RootStackParamList, 'TeamDetail'>>();
+  const navigation = useNavigation<RootNavigation>();
+  const { teamId } = route.params;
+  const userId = useStore(s => s.user?.id);
+  const { isOffline } = useSyncStatus();
 
   const [team, setTeam] = useState<TeamWithMembers | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [showInviteModal, setShowInviteModal] = useState(false);
-  const [inviteEmail, setInviteEmail] = useState('');
-  const [inviting, setInviting] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [email, setEmail] = useState('');
+  const [emailError, setEmailError] = useState<string | null>(null);
+  const [inviting, setInviting] = useState(false);
+  const [toRemove, setToRemove] = useState<TeamMember | null>(null);
+  const [removeError, setRemoveError] = useState<string | null>(null);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const hasDataRef = useRef(false);
+  const firstLoadRef = useRef(true);
+  const enter = useStagger({ active: firstLoadRef, cap: 8 });
 
-  const loadTeam = useCallback(async () => {
+  const load = useCallback(async () => {
     try {
       const data = await api.getTeam(teamId);
       hasDataRef.current = true;
@@ -47,9 +94,12 @@ export const TeamDetailScreen: React.FC = () => {
     } catch (error) {
       const message = describeApiError(error).message;
       setLoadError(message);
-      // Si ya hay datos en pantalla se conservan y solo se avisa.
+      // Con datos en pantalla se conservan y solo se avisa, sin bloquear.
       if (hasDataRef.current) {
-        Alert.alert('No se pudo actualizar el equipo', message);
+        toast.show({
+          message: joinError(t.refreshError, message),
+          tone: 'warning',
+        });
       }
     } finally {
       setLoading(false);
@@ -59,529 +109,351 @@ export const TeamDetailScreen: React.FC = () => {
 
   useFocusEffect(
     useCallback(() => {
-      loadTeam();
-    }, [loadTeam]),
+      load();
+    }, [load]),
   );
+
+  React.useEffect(() => {
+    if (!loading) {
+      firstLoadRef.current = false;
+    }
+  }, [loading]);
 
   const handleRefresh = () => {
     setRefreshing(true);
-    loadTeam();
+    load();
+  };
+
+  const openInvite = () => {
+    setEmail('');
+    setEmailError(null);
+    setInviteError(null);
+    setInviteOpen(true);
   };
 
   const handleInvite = async () => {
-    if (!inviteEmail.trim()) {
-      Alert.alert('Error', 'El correo es requerido');
+    const value = email.trim();
+    if (!value) {
+      haptics.warning();
+      setEmailError(t.emailRequired);
       return;
     }
-
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(inviteEmail.trim())) {
-      Alert.alert('Error', 'Ingresa un correo válido');
+    if (!isEmail(value)) {
+      haptics.warning();
+      setEmailError(t.emailInvalid);
       return;
     }
-
     setInviting(true);
+    setEmailError(null);
+    setInviteError(null);
     try {
-      await api.inviteTeamMember(teamId, inviteEmail.trim());
-      setInviteEmail('');
-      setShowInviteModal(false);
-      loadTeam();
-      Alert.alert('Listo', 'Miembro agregado correctamente');
+      await api.inviteTeamMember(teamId, value);
+      haptics.success();
+      setInviteOpen(false);
+      toast.show({ message: t.invitedToast(value), tone: 'success' });
+      load();
     } catch (error) {
-      Alert.alert('No se pudo invitar al miembro', describeApiError(error).message);
+      haptics.warning();
+      setInviteError(errorText(t.inviteError, error));
     } finally {
       setInviting(false);
     }
   };
 
-  const handleRemoveMember = (member: TeamMember) => {
-    Alert.alert(
-      'Quitar miembro',
-      `¿Estás seguro de quitar a ${member.userName || member.userEmail || 'este miembro'} del equipo?`,
-      [
-        {text: 'Cancelar', style: 'cancel'},
-        {
-          text: 'Quitar',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await api.removeTeamMember(teamId, member.id);
-              loadTeam();
-              Alert.alert('Listo', 'Miembro quitado del equipo');
-            } catch (error) {
-              Alert.alert(
-                'No se pudo quitar al miembro',
-                describeApiError(error).message,
-              );
-            }
-          },
-        },
-      ],
-    );
-  };
-
-  const handleDeleteTeam = () => {
-    Alert.alert(
-      'Eliminar equipo',
-      '¿Estás seguro de eliminar este equipo? Las cajas compartidas volverán a ser privadas.',
-      [
-        {text: 'Cancelar', style: 'cancel'},
-        {
-          text: 'Eliminar',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await api.deleteTeam(teamId);
-              Alert.alert('Listo', 'Equipo eliminado');
-              navigation.goBack();
-            } catch (error) {
-              Alert.alert(
-                'No se pudo eliminar el equipo',
-                describeApiError(error).message,
-              );
-            }
-          },
-        },
-      ],
-    );
-  };
-
-  const getRoleLabel = (role: string) => {
-    switch (role) {
-      case 'admin':
-        return 'Admin';
-      case 'viewer':
-        return 'Solo lectura';
-      default:
-        return 'Miembro';
+  const handleRemove = async () => {
+    if (!toRemove || removing) {
+      return;
+    }
+    const member = toRemove;
+    const leaving = member.userId === userId;
+    setRemoving(true);
+    setRemoveError(null);
+    try {
+      await api.removeTeamMember(teamId, member.id);
+      setToRemove(null);
+      if (leaving) {
+        toast.show({
+          message: t.leftToast(team?.name ?? ''),
+          tone: 'success',
+        });
+        navigation.navigate('Teams');
+        return;
+      }
+      toast.show({
+        message: t.removedToast(memberName(member)),
+        tone: 'success',
+      });
+      load();
+    } catch (error) {
+      setRemoveError(errorText(t.removeError, error));
+    } finally {
+      setRemoving(false);
     }
   };
 
-  const getRoleColor = (role: string) => {
-    switch (role) {
-      case 'admin':
-        return '#e94560';
-      case 'viewer':
-        return '#666';
-      default:
-        return '#0f3460';
+  const handleDeleteTeam = async () => {
+    if (!team || deleting) {
+      return;
+    }
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await api.deleteTeam(teamId);
+      toast.show({ message: t.deletedToast(team.name), tone: 'success' });
+      navigation.goBack();
+    } catch (error) {
+      setDeleteError(errorText(t.deleteError, error));
+    } finally {
+      setDeleting(false);
     }
   };
-
-  const renderMemberItem = ({item}: {item: TeamMember}) => (
-    <View style={styles.memberCard}>
-      <View style={styles.memberAvatar}>
-        <Text style={styles.memberAvatarText}>
-          {initial(item.userName || item.userEmail)}
-        </Text>
-      </View>
-      <View style={styles.memberInfo}>
-        <Text style={styles.memberName}>{item.userName || 'Sin nombre'}</Text>
-        <Text style={styles.memberEmail}>{item.userEmail}</Text>
-      </View>
-      <View style={[styles.roleBadge, {backgroundColor: getRoleColor(item.role)}]}>
-        <Text style={styles.roleText}>{getRoleLabel(item.role)}</Text>
-      </View>
-      {item.role !== 'admin' && (
-        <TouchableOpacity
-          style={styles.removeButton}
-          onPress={() => handleRemoveMember(item)}
-          hitSlop={HIT_SLOP}
-          accessibilityRole="button"
-          accessibilityLabel={`Quitar a ${item.userName || item.userEmail} del equipo`}>
-          <Text style={styles.removeButtonText}>x</Text>
-        </TouchableOpacity>
-      )}
-    </View>
-  );
 
   if (loading) {
     return (
-      <View style={styles.centered}>
-        <ActivityIndicator size="large" color="#e94560" />
-      </View>
+      <Screen scroll contentStyle={styles.content}>
+        <Header title="" size="compact" back showStatus={false} />
+        <View style={styles.skeletons}>
+          <Skeleton width={200} height={34} />
+          <Skeleton width={120} height={16} />
+          <Skeleton height={72} radius={theme.radius.card} />
+          <Skeleton height={72} radius={theme.radius.card} />
+        </View>
+      </Screen>
     );
   }
 
   if (!team) {
     return (
-      <View style={styles.centered}>
-        <Text style={styles.errorText}>
-          {loadError ?? 'Equipo no encontrado'}
-        </Text>
-        <TouchableOpacity
-          style={styles.inviteButton}
-          onPress={() => {
-            setLoading(true);
-            loadTeam();
+      <Screen scroll contentStyle={styles.content}>
+        <Header title="" size="compact" back />
+        <EmptyState
+          icon={CircleAlert}
+          title={loadError ? t.errorTitle : t.notFound}
+          message={loadError ?? undefined}
+          action={{
+            label: common.common.retry,
+            onPress: () => {
+              setLoading(true);
+              load();
+            },
           }}
-          accessibilityRole="button">
-          <Text style={styles.inviteButtonText}>Reintentar</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => navigation.goBack()}
-          accessibilityRole="button"
-          accessibilityLabel="Volver">
-          <Text style={styles.backButtonText}>{'<'}</Text>
-        </TouchableOpacity>
-      </View>
+        />
+      </Screen>
     );
   }
 
+  // Borrar el equipo: canDeleteTeam. Quitar miembros: canRemoveMember.
+  const canDelete = canDeleteTeam({ ownerId: team.ownerId, myUserId: userId });
+  const toRemoveIsMe = !!toRemove && toRemove.userId === userId;
+  const myRole = team.members.find(m => m.userId === userId)?.role;
+
+
   return (
-    <View style={styles.container}>
-      {/* Header */}
-      <View style={styles.header}>
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => navigation.goBack()}
-          hitSlop={HIT_SLOP}
-          accessibilityRole="button"
-          accessibilityLabel="Volver">
-          <Text style={styles.backButtonText}>{'<'}</Text>
-        </TouchableOpacity>
-        <Text style={styles.headerTitle}>{team.name}</Text>
-        <TouchableOpacity
-          style={styles.deleteButton}
-          onPress={handleDeleteTeam}
-          hitSlop={HIT_SLOP}
-          accessibilityRole="button"
-          accessibilityLabel="Eliminar equipo">
-          <Text style={styles.deleteButtonText}>🗑</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Team Info */}
-      <View style={styles.teamInfo}>
-        <View style={styles.teamIcon}>
-          <Text style={styles.teamIconText}>
-            {initial(team.name)}
-          </Text>
-        </View>
-        <Text style={styles.teamName}>{team.name}</Text>
-        <Text style={styles.teamMeta}>
-          {team.memberCount} {team.memberCount === 1 ? 'miembro' : 'miembros'}
-        </Text>
-      </View>
-
-      {/* Members Section */}
-      <View style={styles.sectionHeader}>
-        <Text style={styles.sectionTitle}>Miembros</Text>
-        <TouchableOpacity
-          style={styles.inviteButton}
-          onPress={() => setShowInviteModal(true)}
-          hitSlop={HIT_SLOP}
-          accessibilityRole="button">
-          <Text style={styles.inviteButtonText}>+ Invitar</Text>
-        </TouchableOpacity>
-      </View>
-
-      <FlatList
-        data={team.members}
-        renderItem={renderMemberItem}
-        keyExtractor={item => item.id}
-        contentContainerStyle={styles.listContent}
-        refreshControl={
+    <Screen
+      scroll
+      contentStyle={styles.content}
+      scrollProps={{
+        refreshControl: (
           <RefreshControl
             refreshing={refreshing}
             onRefresh={handleRefresh}
-            tintColor="#e94560"
+            tintColor={theme.colors.inkMuted}
           />
-        }
-        ListEmptyComponent={
-          <View style={styles.emptyMembers}>
-            <Text style={styles.emptyText}>No hay miembros</Text>
-          </View>
-        }
+        ),
+      }}
+    >
+      <Header
+        title={team.name}
+        eyebrow={people.teams.members(team.memberCount)}
+        back
       />
 
-      {/* Invite Modal */}
-      <Modal
-        visible={showInviteModal}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setShowInviteModal(false)}>
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>Invitar miembro</Text>
-            <Text style={styles.modalSubtitle}>
-              Ingresa el correo de un usuario registrado
-            </Text>
-            <TextInput
-              style={styles.modalInput}
-              placeholder="email@ejemplo.com"
-              placeholderTextColor="#666"
-              value={inviteEmail}
-              onChangeText={setInviteEmail}
-              keyboardType="email-address"
-              autoCapitalize="none"
-              autoFocus
-            />
-            <View style={styles.modalButtons}>
-              <TouchableOpacity
-                style={styles.modalCancelButton}
-                onPress={() => {
-                  setShowInviteModal(false);
-                  setInviteEmail('');
-                }}>
-                <Text style={styles.modalCancelText}>Cancelar</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[
-                  styles.modalInviteButton,
-                  inviting && styles.modalButtonDisabled,
-                ]}
-                onPress={handleInvite}
-                disabled={inviting}>
-                {inviting ? (
-                  <ActivityIndicator size="small" color="#fff" />
-                ) : (
-                  <Text style={styles.modalInviteText}>Invitar</Text>
-                )}
-              </TouchableOpacity>
-            </View>
-          </View>
+      {isOffline ? (
+        <OfflineNote message={t.needsNetwork} />
+      ) : null}
+
+      <View style={styles.sectionHeader}>
+        <Text variant="heading">{t.membersTitle}</Text>
+        <Button
+          label={t.invite}
+          icon={UserPlus}
+          variant="secondary"
+          size="sm"
+          onPress={openInvite}
+          disabled={isOffline}
+        />
+      </View>
+
+      {team.members.length === 0 ? (
+        <Text color="inkMuted">{t.noMembers}</Text>
+      ) : (
+        <View style={styles.list}>
+          {team.members.map((member, index) => {
+            const name = memberName(member);
+            const isMe = member.userId === userId;
+            const canRemove = canRemoveMember({
+              ownerId: team.ownerId,
+              myUserId: userId,
+              myRole,
+              memberUserId: member.userId,
+            });
+            return (
+              <Animated.View
+                key={member.id}
+                entering={enter()}
+                style={[styles.member, index > 0 ? styles.divider : null]}
+              >
+                <Avatar name={name} size={44} />
+                <View style={styles.memberText}>
+                  <Text variant="bodyStrong" numberOfLines={1}>
+                    {name}
+                    {member.userId === userId ? ` · ${t.you}` : ''}
+                  </Text>
+                  <Text variant="label" color="inkMuted" numberOfLines={1}>
+                    {member.userEmail}
+                  </Text>
+                </View>
+                {/* «Miembro» es lo normal: solo se marca el rol si es otro. */}
+                {member.role !== 'member' ? (
+                  <Chip
+                    label={roleLabel(member.role)}
+                    selected={member.role === 'admin'}
+                  />
+                ) : null}
+                {canRemove ? (
+                  <IconButton
+                    icon={UserMinus}
+                    accessibilityLabel={isMe ? t.leaveMember : t.removeMember(name)}
+                    onPress={() => {
+                      setRemoveError(null);
+                      setToRemove(member);
+                    }}
+                    color="danger"
+                  />
+                ) : null}
+              </Animated.View>
+            );
+          })}
         </View>
-      </Modal>
-    </View>
+      )}
+
+      {canDelete ? (
+        <View style={styles.danger}>
+          <Text variant="label" color="inkMuted">
+            {t.deleteText}
+          </Text>
+          {deleteError ? (
+            <Text variant="label" color="danger" accessibilityRole="alert">
+              {deleteError}
+            </Text>
+          ) : null}
+          <HoldToConfirm
+            label={t.holdToDelete}
+            onConfirm={handleDeleteTeam}
+            disabled={isOffline || deleting}
+            icon={Trash2}
+          />
+        </View>
+      ) : null}
+
+      <Sheet
+        visible={inviteOpen}
+        onClose={() => (inviting ? undefined : setInviteOpen(false))}
+        title={t.inviteSheetTitle}
+        error={inviteError ?? undefined}
+      >
+        <View style={styles.sheetBody}>
+          <Text color="inkMuted">{t.inviteHint}</Text>
+          <Field
+            label={t.emailLabel}
+            placeholder={t.emailPlaceholder}
+            value={email}
+            onChangeText={text => {
+              setEmail(text);
+              if (emailError) {
+                setEmailError(null);
+              }
+            }}
+            error={emailError}
+            keyboardType="email-address"
+            autoCapitalize="none"
+            autoCorrect={false}
+            autoComplete="email"
+            autoFocus
+            returnKeyType="send"
+            onSubmitEditing={handleInvite}
+            editable={!inviting}
+          />
+          <Button
+            label={t.sendInvite}
+            onPress={handleInvite}
+            loading={inviting}
+            loadingLabel={t.inviting}
+            disabled={isOffline}
+            fullWidth
+          />
+        </View>
+      </Sheet>
+
+      <Sheet
+        visible={toRemove !== null}
+        onClose={() => (removing ? undefined : setToRemove(null))}
+        title={
+          toRemove
+            ? toRemoveIsMe
+              ? t.leaveSheetTitle
+              : t.removeSheetTitle(memberName(toRemove))
+            : undefined
+        }
+        error={removeError ?? undefined}
+      >
+        <View style={styles.sheetBody}>
+          <Text color="inkMuted">
+            {toRemoveIsMe ? t.leaveSheetText : t.removeSheetText}
+          </Text>
+          <HoldToConfirm
+            label={toRemoveIsMe ? t.holdToLeave : t.holdToRemove}
+            onConfirm={handleRemove}
+            disabled={isOffline || removing}
+            icon={UserMinus}
+          />
+        </View>
+      </Sheet>
+    </Screen>
   );
 };
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#1a1a2e',
-  },
-  centered: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#1a1a2e',
-  },
-  errorText: {
-    color: '#888',
-    fontSize: 16,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    padding: 20,
-    paddingTop: 60,
-    backgroundColor: '#16213e',
-  },
-  backButton: {
-    width: 40,
-    height: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  backButtonText: {
-    color: '#fff',
-    fontSize: 24,
-    fontWeight: 'bold',
-  },
-  headerTitle: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  deleteButton: {
-    width: 40,
-    height: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  deleteButtonText: {
-    fontSize: 20,
-  },
-  teamInfo: {
-    alignItems: 'center',
-    padding: 24,
-    borderBottomWidth: 1,
-    borderBottomColor: '#0f3460',
-  },
-  teamIcon: {
-    width: 80,
-    height: 80,
-    borderRadius: 40,
-    backgroundColor: '#e94560',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  teamIconText: {
-    color: '#fff',
-    fontSize: 36,
-    fontWeight: 'bold',
-  },
-  teamName: {
-    color: '#fff',
-    fontSize: 24,
-    fontWeight: '600',
-    marginBottom: 4,
-  },
-  teamMeta: {
-    color: '#888',
-    fontSize: 14,
-  },
-  sectionHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: 16,
-  },
-  sectionTitle: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  inviteButton: {
-    backgroundColor: '#0f3460',
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: 8,
-  },
-  inviteButtonText: {
-    color: '#e94560',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  listContent: {
-    padding: 16,
-    paddingTop: 0,
-  },
-  memberCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#16213e',
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 8,
-  },
-  memberAvatar: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: '#0f3460',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 12,
-  },
-  memberAvatarText: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: 'bold',
-  },
-  memberInfo: {
-    flex: 1,
-  },
-  memberName: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  memberEmail: {
-    color: '#888',
-    fontSize: 12,
-  },
-  roleBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 12,
-    marginRight: 8,
-  },
-  roleText: {
-    color: '#fff',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  removeButton: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: '#0f3460',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  removeButtonText: {
-    color: '#e94560',
-    fontSize: 16,
-    fontWeight: 'bold',
-  },
-  emptyMembers: {
-    padding: 24,
-    alignItems: 'center',
-  },
-  emptyText: {
-    color: '#888',
-    fontSize: 14,
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.7)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  modalContent: {
-    backgroundColor: '#16213e',
-    borderRadius: 16,
-    padding: 24,
-    width: '85%',
-  },
-  modalTitle: {
-    color: '#fff',
-    fontSize: 20,
-    fontWeight: '600',
-    marginBottom: 8,
-    textAlign: 'center',
-  },
-  modalSubtitle: {
-    color: '#888',
-    fontSize: 14,
-    marginBottom: 20,
-    textAlign: 'center',
-  },
-  modalInput: {
-    backgroundColor: '#0f3460',
-    borderRadius: 12,
-    padding: 16,
-    color: '#fff',
-    fontSize: 16,
-    marginBottom: 20,
-  },
-  modalButtons: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-  },
-  modalCancelButton: {
-    flex: 1,
-    padding: 14,
-    marginRight: 8,
-    borderRadius: 8,
-    backgroundColor: '#0f3460',
-    alignItems: 'center',
-  },
-  modalCancelText: {
-    color: '#888',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  modalInviteButton: {
-    flex: 1,
-    padding: 14,
-    marginLeft: 8,
-    borderRadius: 8,
-    backgroundColor: '#e94560',
-    alignItems: 'center',
-  },
-  modalButtonDisabled: {
-    opacity: 0.6,
-  },
-  modalInviteText: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-});
+const makeStyles = (theme: Theme) =>
+  StyleSheet.create({
+    content: {
+      gap: theme.space.lg,
+      paddingBottom: theme.space.xxxl,
+      flexGrow: 1,
+    },
+    skeletons: { gap: theme.space.md },
+    sectionHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      marginTop: theme.space.sm,
+    },
+    list: {
+      backgroundColor: theme.colors.surface,
+      borderWidth: 1,
+      borderColor: theme.colors.line,
+      borderRadius: theme.radius.card,
+      overflow: 'hidden',
+    },
+    divider: { borderTopWidth: 1, borderTopColor: theme.colors.line },
+    member: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: theme.space.md,
+      minHeight: 72,
+      paddingHorizontal: theme.space.lg,
+      paddingVertical: theme.space.md,
+    },
+    memberText: { flex: 1, gap: 2 },
+    danger: { gap: theme.space.md, marginTop: theme.space.xl },
+    sheetBody: { gap: theme.space.lg },
+  });

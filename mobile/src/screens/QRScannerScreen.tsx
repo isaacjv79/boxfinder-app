@@ -1,38 +1,79 @@
-import React, {useState, useEffect, useCallback, useRef} from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  View,
-  Text,
-  StyleSheet,
-  TouchableOpacity,
-  Alert,
-  Linking,
+  AccessibilityInfo,
   ActivityIndicator,
   AppState,
+  Linking,
+  StatusBar,
+  StyleSheet,
+  View,
 } from 'react-native';
-import {useNavigation, useFocusEffect} from '@react-navigation/native';
-import {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useReducedMotion } from 'react-native-reanimated';
 import {
   Camera,
   useCameraDevice,
   useCodeScanner,
 } from 'react-native-vision-camera';
-import {RootStackParamList} from '../types';
-import {api} from '../services/api';
-import {describeApiError} from '../services/errors';
-import {extractQrUuid} from '../services/qr';
+import {
+  CameraOff,
+  Flashlight,
+  FlashlightOff,
+  Keyboard as KeyboardIcon,
+  ScanQrCode,
+  X,
+} from 'lucide-react-native';
+import { RootNavigation } from '../navigation/types';
+import { api } from '../services/api';
+import { describeApiError } from '../services/errors';
+import { extractQrUuid } from '../services/qr';
+import { es } from '../i18n/es';
+import { getTheme, motion, TOUCH_MIN } from '../theme';
+import { Button, Sheet, Text, exitMs, haptics } from '../ui';
+import { ScanFrame } from './find/ScanFrame';
+import { ViewerButton } from './find/ViewerButton';
+import {
+  ScanSheetContent,
+  ScanSheetState,
+  announcement,
+  sheetTitle,
+} from './find/ScanSheetContent';
 
-type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
+const find = es.find;
+
+/** El visor es siempre oscuro, sea cual sea el tema del sistema. */
+const dark = getTheme('dark');
+const s = find.scan;
 
 type PermissionState = 'checking' | 'granted' | 'denied';
 
+/** Lo que tarda la hoja en salir antes de navegar (salida = 70 % de la entrada). */
+const SHEET_EXIT_MS = exitMs(motion.sheet);
+
 export const QRScannerScreen: React.FC = () => {
-  const navigation = useNavigation<NavigationProp>();
-  const [permission, setPermission] = useState<PermissionState>('checking');
-  const [isActive, setIsActive] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
+  const navigation = useNavigation<RootNavigation>();
+  const insets = useSafeAreaInsets();
+  const reduced = useReducedMotion();
   const device = useCameraDevice('back');
+  const [permission, setPermission] = useState<PermissionState>('checking');
+  const [focused, setFocused] = useState(false);
+  const [appActive, setAppActive] = useState(AppState.currentState === 'active');
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [torch, setTorch] = useState(false);
+  const [sheet, setSheet] = useState<ScanSheetState | null>(null);
   // Candado síncrono: el escáner dispara varias lecturas antes de re-renderizar.
   const scanLock = useRef(false);
+  const mounted = useRef(true);
+  // Ya se programó la salida (replace): bloquea un segundo toque rápido.
+  const leaving = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const releaseLock = useCallback(() => {
     scanLock.current = false;
@@ -49,8 +90,9 @@ export const QRScannerScreen: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    // Al volver de Ajustes la app regresa de segundo plano.
+    // Al volver de Ajustes la app regresa de segundo plano: se re-revisa.
     const sub = AppState.addEventListener('change', state => {
+      setAppActive(state === 'active');
       if (state === 'active') {
         checkPermission();
       }
@@ -58,68 +100,61 @@ export const QRScannerScreen: React.FC = () => {
     return () => sub.remove();
   }, [checkPermission]);
 
-  // Activa la cámara y re-revisa el permiso al enfocar la pantalla
+  // Activa la cámara y re-revisa el permiso al enfocar la pantalla.
   useFocusEffect(
     useCallback(() => {
       checkPermission();
-      setIsActive(true);
+      setFocused(true);
+      leaving.current = false;
       releaseLock();
       return () => {
-        setIsActive(false);
+        setFocused(false);
+        setTorch(false);
       };
     }, [checkPermission, releaseLock]),
   );
 
-  const goCreateContainer = (qrCode: string) => {
-    releaseLock();
-    // Home recibe la etiqueta y abre el formulario de alta ya vinculado.
-    (
-      navigation as unknown as {
-        navigate: (
-          name: 'Main',
-          params: {screen: 'Home'; params: {pendingQrCode: string}},
-        ) => void;
-      }
-    ).navigate('Main', {screen: 'Home', params: {pendingQrCode: qrCode}});
-  };
-
-  const handleQRCode = async (qrCode: string) => {
-    try {
-      const container = await api.getContainerByQr(qrCode);
-      releaseLock();
-      navigation.navigate('ContainerDetail', {containerId: container.id});
-    } catch (error) {
-      const info = describeApiError(error);
-      if (info.kind === 'notFound') {
-        Alert.alert(
-          'Etiqueta sin caja',
-          'Esta etiqueta todavía no está vinculada a ninguna caja. ¿Quieres crear una caja con esta etiqueta?',
-          [
-            {text: 'Cancelar', style: 'cancel', onPress: releaseLock},
-            {text: 'Crear caja', onPress: () => goCreateContainer(qrCode)},
-          ],
-          {cancelable: true, onDismiss: releaseLock},
-        );
-        return;
-      }
-      let title = 'Error';
-      let message = info.message;
-      if (info.kind === 'forbidden') {
-        title = 'Sin acceso';
-        message =
-          'Esta caja pertenece a otro usuario o a un equipo al que no perteneces.';
-      } else if (info.kind === 'network' || info.kind === 'timeout') {
-        title = 'Sin conexión';
-        message = 'Sin conexión o el servidor no responde. Intenta de nuevo.';
-      }
-      Alert.alert(title, message, [{text: 'OK', onPress: releaseLock}], {
-        cancelable: true,
-        onDismiss: releaseLock,
-      });
+  /** Muestra un resultado en la hoja y lo anuncia al lector de pantalla. */
+  const showResult = useCallback((next: ScanSheetState) => {
+    if (!mounted.current) {
+      return;
     }
-  };
+    setIsProcessing(false);
+    setSheet(next);
+    const message = announcement(next);
+    if (message) {
+      AccessibilityInfo.announceForAccessibility(message);
+    }
+  }, []);
 
-  // Handle QR code scan
+  // Mapeo de errores igual que antes: 404 → crear caja, 403 → sin acceso,
+  // red/timeout → sin conexión, resto → mensaje de la API. Con reintento.
+  const handleQRCode = useCallback(
+    async (qrCode: string) => {
+      try {
+        const container = await api.getContainerByQr(qrCode);
+        showResult({ mode: 'found', container });
+      } catch (error) {
+        const info = describeApiError(error);
+        if (info.kind === 'notFound') {
+          showResult({ mode: 'notFound', code: qrCode });
+        } else if (info.kind === 'forbidden') {
+          showResult({ mode: 'forbidden', code: qrCode });
+        } else if (info.kind === 'network' || info.kind === 'timeout') {
+          showResult({ mode: 'network', code: qrCode, retrying: false });
+        } else {
+          showResult({
+            mode: 'error',
+            code: qrCode,
+            message: info.message,
+            retrying: false,
+          });
+        }
+      }
+    },
+    [showResult],
+  );
+
   const codeScanner = useCodeScanner({
     codeTypes: ['qr'],
     onCodeScanned: codes => {
@@ -135,258 +170,278 @@ export const QRScannerScreen: React.FC = () => {
 
       const qrCode = extractQrUuid(raw);
       if (!qrCode) {
-        Alert.alert(
-          'Código no reconocido',
-          'Este código no es una etiqueta de BoxFinder.',
-          [{text: 'OK', onPress: releaseLock}],
-          {cancelable: true, onDismiss: releaseLock},
-        );
+        haptics.warning();
+        showResult({ mode: 'invalid' });
         return;
       }
+      haptics.success();
       handleQRCode(qrCode);
     },
   });
 
-  const openSettings = () => {
-    Linking.openSettings();
+  /** «Escanear otra» o cerrar la hoja: suelta el candado y reanuda la cámara. */
+  const scanAgain = useCallback(() => {
+    setSheet(null);
+    releaseLock();
+  }, [releaseLock]);
+
+  const openManual = () => {
+    if (scanLock.current) {
+      return;
+    }
+    setTorch(false);
+    setSheet({ mode: 'manual', submitting: false });
   };
 
-  // Loading state
-  if (permission === 'checking') {
-    return (
-      <View style={styles.centered}>
-        <ActivityIndicator size="large" color="#e94560" />
-        <Text style={styles.loadingText}>Solicitando permisos...</Text>
-      </View>
-    );
-  }
+  const submitManual = (code: string) => {
+    if (scanLock.current) {
+      return;
+    }
+    scanLock.current = true;
+    setSheet({ mode: 'manual', submitting: true });
+    handleQRCode(code);
+  };
 
-  // Permission denied
-  if (permission === 'denied') {
-    return (
-      <View style={styles.centered}>
-        <Text style={styles.permissionIcon}>📷</Text>
-        <Text style={styles.permissionTitle}>Acceso a la cámara requerido</Text>
-        <Text style={styles.permissionText}>
-          BoxFinder necesita acceso a la cámara para escanear los códigos QR de
-          tus cajas. Actívalo en Ajustes.
-        </Text>
-        <TouchableOpacity
-          style={styles.settingsButton}
-          onPress={openSettings}
-          accessibilityRole="button">
-          <Text style={styles.settingsButtonText}>Abrir Ajustes</Text>
-        </TouchableOpacity>
-      </View>
+  const retry = (code: string) => {
+    setSheet(prev =>
+      prev && (prev.mode === 'network' || prev.mode === 'error')
+        ? { ...prev, retrying: true }
+        : prev,
     );
-  }
+    handleQRCode(code);
+  };
 
-  // No camera device
-  if (!device) {
+  /** Cierra la hoja y, cuando ha salido, sustituye el visor por el destino. */
+  const leaveTo = (go: () => void) => {
+    if (leaving.current) {
+      return;
+    }
+    leaving.current = true;
+    setSheet(null);
+    setTimeout(() => {
+      if (!mounted.current) {
+        return;
+      }
+      releaseLock();
+      go();
+    }, SHEET_EXIT_MS);
+  };
+
+  const openContainer = (containerId: string) =>
+    leaveTo(() => navigation.replace('ContainerDetail', { containerId }));
+
+  const createWithLabel = (pendingQrCode: string) =>
+    leaveTo(() => navigation.replace('NewContainer', { pendingQrCode }));
+
+  const close = () => navigation.goBack();
+
+  const cameraActive =
+    permission === 'granted' && focused && appActive && sheet === null;
+  const locked = isProcessing || (sheet !== null && sheet.mode !== 'manual');
+
+  const closeButton = (
+    <ViewerButton
+      icon={X}
+      accessibilityLabel={s.close}
+      onPress={close}
+      size={44}
+      style={[styles.close, { top: insets.top + dark.space.sm }]}
+    />
+  );
+
+  const sheetView = (
+    <Sheet
+      visible={sheet !== null}
+      onClose={scanAgain}
+      title={sheet ? sheetTitle(sheet) : ''}
+    >
+      {sheet ? (
+        <ScanSheetContent
+          state={sheet}
+          onOpen={openContainer}
+          onCreate={createWithLabel}
+          onRetry={retry}
+          onScanAnother={scanAgain}
+          onManualSubmit={submitManual}
+        />
+      ) : null}
+    </Sheet>
+  );
+
+  if (permission !== 'granted' || !device) {
+    const noCamera = permission === 'granted' && !device;
     return (
-      <View style={styles.centered}>
-        <Text style={styles.permissionIcon}>⚠️</Text>
-        <Text style={styles.permissionTitle}>Cámara no disponible</Text>
-        <Text style={styles.permissionText}>
-          No se pudo acceder a la cámara del dispositivo.
-        </Text>
+      <View style={styles.root}>
+        <StatusBar barStyle="light-content" />
+        <View
+          style={[
+            styles.centered,
+            {
+              paddingTop: insets.top + dark.space.huge,
+              paddingBottom: insets.bottom + dark.space.xxl,
+            },
+          ]}
+        >
+          {permission === 'checking' ? (
+            <View style={styles.checking} accessible accessibilityLabel={s.checkingPermission}>
+              <ActivityIndicator color={dark.colors.inkMuted} />
+            </View>
+          ) : (
+            <View style={styles.notice}>
+              <View style={styles.badge}>
+                <CameraOff
+                  size={28}
+                  color={dark.colors.inkMuted}
+                  strokeWidth={1.75}
+                />
+              </View>
+              <Text variant="title" style={styles.inkText}>
+                {noCamera ? s.noCameraTitle : s.permissionTitle}
+              </Text>
+              <Text style={styles.mutedText}>
+                {noCamera ? s.noCameraText : s.permissionText}
+              </Text>
+              <Button
+                label={noCamera ? s.manualLabel : s.openSettings}
+                icon={noCamera ? KeyboardIcon : undefined}
+                onPress={noCamera ? openManual : () => Linking.openSettings()}
+                style={styles.noticeAction}
+              />
+            </View>
+          )}
+        </View>
+        {closeButton}
+        {sheetView}
       </View>
     );
   }
 
   return (
-    <View style={styles.container}>
+    <View style={styles.root}>
+      <StatusBar barStyle="light-content" />
       <Camera
         style={StyleSheet.absoluteFill}
         device={device}
-        isActive={isActive && !isProcessing}
+        isActive={cameraActive}
         codeScanner={codeScanner}
+        torch={torch && device.hasTorch ? 'on' : 'off'}
       />
 
-      {/* Overlay */}
-      <View style={styles.overlay}>
-        {/* Header */}
-        <View style={styles.header}>
-          <Text style={styles.headerTitle}>Escanear QR</Text>
-          <Text style={styles.headerSubtitle}>
-            Apunta al código QR de la caja
-          </Text>
-        </View>
-
-        {/* Scanner Frame */}
-        <View style={styles.scannerFrame}>
-          <View style={styles.cornerTL} />
-          <View style={styles.cornerTR} />
-          <View style={styles.cornerBL} />
-          <View style={styles.cornerBR} />
-        </View>
-
-        {/* Processing indicator */}
-        {isProcessing && (
-          <View style={styles.processingOverlay}>
-            <ActivityIndicator size="large" color="#e94560" />
-            <Text style={styles.processingText}>Buscando caja...</Text>
+      <View
+        style={[
+          styles.overlay,
+          {
+            paddingTop: insets.top + dark.space.sm,
+            paddingBottom: insets.bottom + dark.space.xxl,
+          },
+        ]}
+        pointerEvents="box-none"
+      >
+        <View style={styles.topBar} pointerEvents="none">
+          <View style={styles.titlePill}>
+            <ScanQrCode
+              size={18}
+              color={dark.colors.ink}
+              strokeWidth={1.75}
+            />
+            <Text variant="label" style={styles.inkText}>
+              {s.title}
+            </Text>
           </View>
-        )}
+        </View>
 
-        {/* Bottom info */}
-        <View style={styles.bottomInfo}>
-          <Text style={styles.infoText}>
-            Escanea el código QR de una caja para ver su contenido
-          </Text>
+        <View style={styles.center} pointerEvents="none">
+          <ScanFrame locked={locked} reduced={reduced} />
+          <View
+            style={styles.hintPill}
+            accessibilityLiveRegion="polite"
+          >
+            {isProcessing ? (
+              <ActivityIndicator size="small" color={dark.colors.ink} />
+            ) : null}
+            <Text variant="label" style={styles.inkText}>
+              {isProcessing ? s.looking : s.aim}
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.bottomBar}>
+          {device.hasTorch ? (
+            <ViewerButton
+              icon={torch ? FlashlightOff : Flashlight}
+              accessibilityLabel={torch ? s.torchOff : s.torchOn}
+              onPress={() => setTorch(v => !v)}
+              caption={s.torchLabel}
+              active={torch}
+            />
+          ) : null}
+          <ViewerButton
+            icon={KeyboardIcon}
+            accessibilityLabel={s.manualLabel}
+            accessibilityHint={s.manualHint}
+            onPress={openManual}
+            caption={s.manualLabel}
+          />
         </View>
       </View>
+
+      {closeButton}
+      {sheetView}
     </View>
   );
 };
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#000',
-  },
-  centered: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#1a1a2e',
-    padding: 40,
-  },
-  loadingText: {
-    color: '#888',
-    marginTop: 16,
-    fontSize: 16,
-  },
-  permissionIcon: {
-    fontSize: 60,
-    marginBottom: 20,
-  },
-  permissionTitle: {
-    color: '#fff',
-    fontSize: 22,
-    fontWeight: 'bold',
-    marginBottom: 12,
-    textAlign: 'center',
-  },
-  permissionText: {
-    color: '#888',
-    fontSize: 16,
-    textAlign: 'center',
-    lineHeight: 24,
-    marginBottom: 30,
-  },
-  settingsButton: {
-    backgroundColor: '#e94560',
-    paddingHorizontal: 30,
-    paddingVertical: 14,
-    borderRadius: 12,
-  },
-  settingsButtonText: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: '600',
-  },
+  root: { flex: 1, backgroundColor: dark.colors.bg },
   overlay: {
     ...StyleSheet.absoluteFillObject,
     justifyContent: 'space-between',
   },
-  header: {
-    paddingTop: 80,
-    paddingHorizontal: 20,
+  topBar: { alignItems: 'center', minHeight: TOUCH_MIN, justifyContent: 'center' },
+  titlePill: {
+    flexDirection: 'row',
     alignItems: 'center',
+    gap: dark.space.sm,
+    paddingHorizontal: dark.space.md,
+    paddingVertical: dark.space.sm,
+    borderRadius: dark.radius.pill,
+    backgroundColor: dark.colors.scrim,
   },
-  headerTitle: {
-    color: '#fff',
-    fontSize: 24,
-    fontWeight: 'bold',
-    marginBottom: 8,
-    textShadowColor: 'rgba(0,0,0,0.8)',
-    textShadowOffset: {width: 0, height: 1},
-    textShadowRadius: 4,
+  center: { alignItems: 'center', gap: dark.space.xxl },
+  hintPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: dark.space.sm,
+    paddingHorizontal: dark.space.lg,
+    paddingVertical: dark.space.sm,
+    borderRadius: dark.radius.pill,
+    backgroundColor: dark.colors.scrim,
   },
-  headerSubtitle: {
-    color: 'rgba(255,255,255,0.8)',
-    fontSize: 16,
-    textShadowColor: 'rgba(0,0,0,0.8)',
-    textShadowOffset: {width: 0, height: 1},
-    textShadowRadius: 4,
-  },
-  scannerFrame: {
-    width: 250,
-    height: 250,
-    alignSelf: 'center',
-    position: 'relative',
-  },
-  cornerTL: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    width: 50,
-    height: 50,
-    borderTopWidth: 4,
-    borderLeftWidth: 4,
-    borderColor: '#e94560',
-    borderTopLeftRadius: 12,
-  },
-  cornerTR: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    width: 50,
-    height: 50,
-    borderTopWidth: 4,
-    borderRightWidth: 4,
-    borderColor: '#e94560',
-    borderTopRightRadius: 12,
-  },
-  cornerBL: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    width: 50,
-    height: 50,
-    borderBottomWidth: 4,
-    borderLeftWidth: 4,
-    borderColor: '#e94560',
-    borderBottomLeftRadius: 12,
-  },
-  cornerBR: {
-    position: 'absolute',
-    bottom: 0,
-    right: 0,
-    width: 50,
-    height: 50,
-    borderBottomWidth: 4,
-    borderRightWidth: 4,
-    borderColor: '#e94560',
-    borderBottomRightRadius: 12,
-  },
-  processingOverlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    backgroundColor: 'rgba(0,0,0,0.7)',
+  bottomBar: {
+    flexDirection: 'row',
     justifyContent: 'center',
+    gap: dark.space.huge,
+  },
+  close: { position: 'absolute', left: dark.space.lg },
+  centered: {
+    flex: 1,
+    justifyContent: 'center',
+    paddingHorizontal: dark.space.screen,
+  },
+  checking: { alignItems: 'center' },
+  notice: { gap: dark.space.md },
+  badge: {
+    width: 64,
+    height: 64,
+    borderRadius: dark.radius.card,
+    borderWidth: 1,
+    borderColor: dark.colors.line,
+    backgroundColor: dark.colors.surface,
     alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: dark.space.sm,
   },
-  processingText: {
-    color: '#fff',
-    fontSize: 16,
-    marginTop: 16,
-  },
-  bottomInfo: {
-    paddingBottom: 120,
-    paddingHorizontal: 40,
-    alignItems: 'center',
-  },
-  infoText: {
-    color: 'rgba(255,255,255,0.7)',
-    fontSize: 14,
-    textAlign: 'center',
-    textShadowColor: 'rgba(0,0,0,0.8)',
-    textShadowOffset: {width: 0, height: 1},
-    textShadowRadius: 4,
-  },
+  noticeAction: { alignSelf: 'flex-start', marginTop: dark.space.lg },
+  inkText: { color: dark.colors.ink },
+  mutedText: { color: dark.colors.inkMuted },
 });

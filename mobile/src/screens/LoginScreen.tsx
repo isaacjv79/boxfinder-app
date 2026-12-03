@@ -1,29 +1,43 @@
-import React, {useState} from 'react';
+import React, { useRef, useState } from 'react';
+import { StyleSheet, TextInput, View } from 'react-native';
+import Animated from 'react-native-reanimated';
+import { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { Clock } from 'lucide-react-native';
+import { RootStackParamList } from '../navigation/types';
+import { useStore } from '../store/useStore';
+import { describeApiError, isTransientError } from '../services/errors';
+import { t } from '../i18n/es';
+import { useThemedStyles, Theme } from '../theme';
 import {
-  View,
+  Button,
+  Field,
+  FormError,
+  Logo,
+  Screen,
   Text,
-  TextInput,
-  TouchableOpacity,
-  StyleSheet,
-  Alert,
-  ActivityIndicator,
-  KeyboardAvoidingView,
-  Platform,
-} from 'react-native';
-import {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import {RootStackParamList} from '../types';
-import {useStore} from '../store/useStore';
-import {describeApiError, isTransientError} from '../services/errors';
+  useStagger,
+  haptics,
+  isEmail,
+} from '../ui';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Login'>;
 };
 
-export const LoginScreen: React.FC<Props> = ({navigation}) => {
+const MAX_RETRIES = 3;
+const RETRY_DELAY_MS = 2000;
+
+type Errors = { email?: string; password?: string; form?: string };
+
+export const LoginScreen: React.FC<Props> = ({ navigation }) => {
+  const styles = useThemedStyles(makeStyles);
+  const enter = useStagger();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState('');
+  const [errors, setErrors] = useState<Errors>({});
+  const passwordRef = useRef<TextInput>(null);
   const login = useStore(state => state.login);
   const sessionExpired = useStore(state => state.sessionExpired);
   const clearSessionExpired = useStore(state => state.clearSessionExpired);
@@ -34,202 +48,198 @@ export const LoginScreen: React.FC<Props> = ({navigation}) => {
     }
   };
 
+  const validate = (): Errors => {
+    const next: Errors = {};
+    if (!email.trim()) {
+      next.email = t.auth.errors.emailRequired;
+    } else if (!isEmail(email.trim())) {
+      next.email = t.auth.errors.emailInvalid;
+    }
+    if (!password) {
+      next.password = t.auth.errors.passwordRequired;
+    }
+    return next;
+  };
+
   const handleLogin = async () => {
-    if (!email.trim() || !password.trim()) {
-      Alert.alert('Error', 'Por favor ingresa tu correo y contraseña');
+    const found = validate();
+    setErrors(found);
+    if (found.email || found.password) {
+      haptics.warning();
       return;
     }
     dismissExpired();
 
     setLoading(true);
-    setLoadingMessage('Conectando...');
+    setLoadingMessage(t.auth.connecting);
 
-    // Retry logic for cold start
-    const maxRetries = 3;
+    // Reintentos: solo sin conexión o por timeout; el resto falla a la primera.
     let lastError: unknown;
-
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
       try {
         if (attempt > 1) {
-          setLoadingMessage(`Reconectando... (intento ${attempt}/${maxRetries})`);
+          setLoadingMessage(t.auth.retrying(attempt, MAX_RETRIES));
         }
-        await login(email, password);
-        return; // Success - exit the function
+        await login(email.trim(), password);
+        return; // Éxito: el navegador cambia de árbol y esta pantalla se desmonta.
       } catch (error) {
         lastError = error;
-
-        // Solo se reintenta sin conexión o por timeout (servidor arrancando)
-        if (!isTransientError(error) || attempt === maxRetries) {
+        if (!isTransientError(error) || attempt === MAX_RETRIES) {
           break;
         }
-
-        // Wait before retry
-        setLoadingMessage('El servidor está iniciando, espera un momento...');
-        await new Promise<void>(resolve => setTimeout(resolve, 2000));
+        await new Promise<void>(resolve => setTimeout(resolve, RETRY_DELAY_MS));
       }
     }
 
-    // All retries failed
-    Alert.alert('No se pudo iniciar sesión', describeApiError(lastError).message);
+    haptics.warning();
+    setErrors({ form: describeApiError(lastError).message });
     setLoading(false);
     setLoadingMessage('');
   };
 
+
   return (
-    <KeyboardAvoidingView
-      style={styles.container}
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-      <View style={styles.content}>
-        <Text style={styles.title}>BoxFinder</Text>
-        <Text style={styles.subtitle}>Organiza tu hogar con IA</Text>
+    <Screen
+      scroll
+      keyboard
+      edges={['top', 'bottom']}
+      contentStyle={styles.content}
+    >
+      <Animated.View entering={enter()} style={styles.brand}>
+        <Logo size={36} variant="wordmark" />
+      </Animated.View>
 
-        {sessionExpired && (
-          <View style={styles.expiredBanner}>
-            <Text style={styles.expiredText}>
-              Tu sesión venció. Inicia sesión de nuevo.
+      <View style={styles.main}>
+        <Animated.View entering={enter()} style={styles.heading}>
+          <Text variant="display">{t.auth.loginTitle}</Text>
+          <Text color="inkMuted">{t.auth.loginSubtitle}</Text>
+        </Animated.View>
+
+        {sessionExpired ? (
+          <Animated.View
+            entering={enter()}
+            style={styles.notice}
+            accessibilityRole="alert"
+          >
+            <Clock
+              size={20}
+              color={styles.noticeIcon.color}
+              strokeWidth={1.75}
+            />
+            <Text variant="label" style={styles.noticeText}>
+              {t.auth.sessionExpired}
             </Text>
-          </View>
-        )}
+          </Animated.View>
+        ) : null}
 
-        <View style={styles.form}>
-          <TextInput
-            style={styles.input}
-            placeholder="Correo"
-            placeholderTextColor="#999"
+        <Animated.View entering={enter()} style={styles.form}>
+          <Field
+            label={t.auth.email}
+            placeholder={t.auth.emailPlaceholder}
             value={email}
             onChangeText={text => {
               dismissExpired();
               setEmail(text);
+              if (errors.email || errors.form) {
+                setErrors(e => ({ ...e, email: undefined, form: undefined }));
+              }
             }}
+            error={errors.email}
             keyboardType="email-address"
             autoCapitalize="none"
             autoCorrect={false}
+            autoComplete="email"
+            textContentType="username"
+            returnKeyType="next"
+            submitBehavior="submit"
+            onSubmitEditing={() => passwordRef.current?.focus()}
+            editable={!loading}
           />
-
-          <TextInput
-            style={styles.input}
-            placeholder="Contraseña"
-            placeholderTextColor="#999"
+          <Field
+            ref={passwordRef}
+            label={t.auth.password}
             value={password}
             onChangeText={text => {
               dismissExpired();
               setPassword(text);
+              if (errors.password || errors.form) {
+                setErrors(e => ({
+                  ...e,
+                  password: undefined,
+                  form: undefined,
+                }));
+              }
             }}
-            secureTextEntry
+            error={errors.password}
+            secure
+            autoComplete="current-password"
+            textContentType="password"
+            returnKeyType="go"
+            onSubmitEditing={handleLogin}
+            editable={!loading}
           />
+        </Animated.View>
 
-          <TouchableOpacity
-            style={[styles.button, loading && styles.buttonDisabled]}
+        <Animated.View entering={enter()} style={styles.actions}>
+          {errors.form ? (
+            <FormError title={t.auth.loginFailed} message={errors.form} />
+          ) : null}
+          <Button
+            label={t.auth.login}
             onPress={handleLogin}
-            disabled={loading}
-            accessibilityRole="button">
-            {loading ? (
-              <View style={styles.loadingContainer}>
-                <ActivityIndicator color="#fff" />
-                {loadingMessage ? (
-                  <Text style={styles.loadingText}>{loadingMessage}</Text>
-                ) : null}
-              </View>
-            ) : (
-              <Text style={styles.buttonText}>Iniciar sesión</Text>
-            )}
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.linkButton}
-            onPress={() => navigation.navigate('Register')}
-            accessibilityRole="button">
-            <Text style={styles.linkText}>
-              ¿No tienes cuenta? <Text style={styles.linkBold}>Regístrate</Text>
-            </Text>
-          </TouchableOpacity>
-        </View>
+            loading={loading}
+            loadingLabel={loadingMessage}
+            fullWidth
+            testID="login-submit"
+          />
+        </Animated.View>
       </View>
-    </KeyboardAvoidingView>
+
+      <Animated.View entering={enter()} style={styles.footer}>
+        <Text color="inkMuted">{t.auth.noAccount}</Text>
+        <Button
+          label={t.auth.createAccount}
+          variant="ghost"
+          size="sm"
+          onPress={() => navigation.navigate('Register')}
+          disabled={loading}
+          style={styles.footerButton}
+        />
+      </Animated.View>
+    </Screen>
   );
 };
 
-const styles = StyleSheet.create({
-  expiredBanner: {
-    backgroundColor: '#5a1e2b',
-    borderRadius: 10,
-    padding: 12,
-    marginBottom: 16,
-  },
-  expiredText: {
-    color: '#fff',
-    fontSize: 14,
-    textAlign: 'center',
-  },
-  container: {
-    flex: 1,
-    backgroundColor: '#1a1a2e',
-  },
-  content: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 30,
-  },
-  title: {
-    fontSize: 42,
-    fontWeight: 'bold',
-    color: '#fff',
-    textAlign: 'center',
-    marginBottom: 8,
-  },
-  subtitle: {
-    fontSize: 16,
-    color: '#888',
-    textAlign: 'center',
-    marginBottom: 50,
-  },
-  form: {
-    gap: 16,
-  },
-  input: {
-    backgroundColor: '#16213e',
-    borderRadius: 12,
-    padding: 16,
-    fontSize: 16,
-    color: '#fff',
-    borderWidth: 1,
-    borderColor: '#0f3460',
-  },
-  button: {
-    backgroundColor: '#e94560',
-    borderRadius: 12,
-    padding: 16,
-    alignItems: 'center',
-    marginTop: 10,
-  },
-  buttonDisabled: {
-    opacity: 0.6,
-  },
-  loadingContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 10,
-  },
-  loadingText: {
-    color: '#fff',
-    fontSize: 14,
-  },
-  buttonText: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  linkButton: {
-    alignItems: 'center',
-    marginTop: 20,
-  },
-  linkText: {
-    color: '#888',
-    fontSize: 14,
-  },
-  linkBold: {
-    color: '#e94560',
-    fontWeight: '600',
-  },
-});
+const makeStyles = (theme: Theme) =>
+  StyleSheet.create({
+    content: { paddingTop: theme.space.lg, paddingBottom: theme.space.lg },
+    brand: { paddingTop: theme.space.sm },
+    main: {
+      flex: 1,
+      justifyContent: 'center',
+      gap: theme.space.xxl,
+      paddingVertical: theme.space.xxxl,
+    },
+    heading: { gap: theme.space.sm },
+    notice: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: theme.space.md,
+      padding: theme.space.md,
+      borderRadius: theme.radius.control,
+      borderWidth: 1,
+      borderColor: theme.colors.warning,
+      backgroundColor: theme.colors.surface,
+    },
+    noticeIcon: { color: theme.colors.warning },
+    noticeText: { flex: 1 },
+    form: { gap: theme.space.lg },
+    actions: { gap: theme.space.md },
+    footer: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: theme.space.xs,
+    },
+    footerButton: { paddingHorizontal: theme.space.sm },
+  });

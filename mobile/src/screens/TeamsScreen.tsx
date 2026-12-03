@@ -1,43 +1,80 @@
-import React, {useState, useCallback} from 'react';
+import React, { useCallback, useRef, useState } from 'react';
+import { RefreshControl, StyleSheet, View } from 'react-native';
+import Animated from 'react-native-reanimated';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import {
-  View,
+  ChevronRight,
+  CircleAlert,
+  Plus,
+  Users,
+} from 'lucide-react-native';
+import { Team } from '../types';
+import { RootNavigation } from '../navigation/types';
+import { api } from '../services/api';
+import { describeApiError } from '../services/errors';
+import { useStore } from '../store/useStore';
+import { es, t as common } from '../i18n/es';
+import { Theme, useTheme, useThemedStyles } from '../theme';
+import {
+  Button,
+  Chip,
+  EmptyState,
+  Field,
+  Header,
+  OfflineNote,
+  IconButton,
+  Pressable,
+  Screen,
+  Sheet,
+  Skeleton,
   Text,
-  StyleSheet,
-  FlatList,
-  TouchableOpacity,
-  TextInput,
-  Alert,
-  ActivityIndicator,
-  RefreshControl,
-  Modal,
-} from 'react-native';
-import {useNavigation, useFocusEffect} from '@react-navigation/native';
-import {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import {RootStackParamList, Team} from '../types';
-import {api} from '../services/api';
-import {describeApiError} from '../services/errors';
-import {HIT_SLOP} from '../components/hitSlop';
-import {RefreshErrorBanner} from '../components/RefreshErrorBanner';
+  useStagger,
+  haptics,
+  toast,
+  useSyncStatus,
+  errorText,
+  joinError,
+} from '../ui';
+import { Avatar } from './people/Avatar';
 
-type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
+const people = es.people;
+
+const t = people.teams;
 
 export const TeamsScreen: React.FC = () => {
-  const navigation = useNavigation<NavigationProp>();
+  const theme = useTheme();
+  const styles = useThemedStyles(makeStyles);
+  const navigation = useNavigation<RootNavigation>();
+  const userId = useStore(s => s.user?.id);
+  const { isOffline } = useSyncStatus();
+
   const [teams, setTeams] = useState<Team[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [showCreateModal, setShowCreateModal] = useState(false);
-  const [newTeamName, setNewTeamName] = useState('');
-  const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [name, setName] = useState('');
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const hasDataRef = useRef(false);
+  const firstLoadRef = useRef(true);
+  const enter = useStagger({ active: firstLoadRef, cap: 8 });
 
-  const loadTeams = useCallback(async () => {
+  const load = useCallback(async () => {
     try {
       const data = await api.getTeams();
+      hasDataRef.current = true;
       setTeams(data);
       setError(null);
     } catch (err) {
-      setError(describeApiError(err).message);
+      const message = describeApiError(err).message;
+      setError(message);
+      if (hasDataRef.current) {
+        toast.show({
+          message: joinError(people.borrowed.refreshError, message),
+          tone: 'warning',
+        });
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -46,376 +83,229 @@ export const TeamsScreen: React.FC = () => {
 
   useFocusEffect(
     useCallback(() => {
-      loadTeams();
-    }, [loadTeams]),
+      load();
+    }, [load]),
   );
+
+  React.useEffect(() => {
+    if (!loading) {
+      firstLoadRef.current = false;
+    }
+  }, [loading]);
 
   const handleRefresh = () => {
     setRefreshing(true);
-    loadTeams();
+    load();
   };
 
-  const handleCreateTeam = async () => {
-    if (!newTeamName.trim()) {
-      Alert.alert('Error', 'El nombre del equipo es requerido');
+  const openSheet = () => {
+    setName('');
+    setNameError(null);
+    setSheetOpen(true);
+  };
+
+  const closeSheet = () => {
+    if (creating) {
       return;
     }
+    setSheetOpen(false);
+  };
 
+  const handleCreate = async () => {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      haptics.warning();
+      setNameError(t.nameRequired);
+      return;
+    }
     setCreating(true);
+    setNameError(null);
     try {
-      await api.createTeam(newTeamName.trim());
-      setNewTeamName('');
-      setShowCreateModal(false);
-      loadTeams();
-      Alert.alert('Listo', 'Equipo creado correctamente');
+      await api.createTeam(trimmed);
+      haptics.success();
+      setSheetOpen(false);
+      toast.show({ message: t.createdToast(trimmed), tone: 'success' });
+      load();
     } catch (err) {
-      Alert.alert('No se pudo crear el equipo', describeApiError(err).message);
+      haptics.warning();
+      setNameError(errorText(t.createError, err));
     } finally {
       setCreating(false);
     }
   };
 
-  const renderTeamItem = ({item}: {item: Team}) => (
-    <TouchableOpacity
-      style={styles.teamCard}
-      onPress={() => navigation.navigate('TeamDetail', {teamId: item.id})}
-      accessibilityRole="button">
-      <View style={styles.teamIcon}>
-        <Text style={styles.teamIconText}>
-          {(item.name || '?').charAt(0).toUpperCase()}
-        </Text>
-      </View>
-      <View style={styles.teamInfo}>
-        <Text style={styles.teamName}>{item.name}</Text>
-        <Text style={styles.teamMeta}>
-          {item.memberCount} {item.memberCount === 1 ? 'miembro' : 'miembros'}
-        </Text>
-        {!!item.ownerName && (
-          <Text style={styles.teamOwner}>Creado por: {item.ownerName}</Text>
-        )}
-      </View>
-      <Text style={styles.chevron}>{'>'}</Text>
-    </TouchableOpacity>
-  );
 
-  if (loading) {
+  const renderBody = () => {
+    if (loading) {
+      return (
+        <View style={styles.skeletons}>
+          <Skeleton height={76} radius={theme.radius.card} />
+          <Skeleton height={76} radius={theme.radius.card} />
+          <Skeleton height={76} radius={theme.radius.card} />
+        </View>
+      );
+    }
+    if (error && teams.length === 0) {
+      return (
+        <EmptyState
+          icon={CircleAlert}
+          title={t.errorTitle}
+          message={error}
+          action={{ label: common.common.retry, onPress: handleRefresh }}
+        />
+      );
+    }
+    if (teams.length === 0) {
+      return (
+        <EmptyState
+          icon={Users}
+          title={t.emptyTitle}
+          message={t.emptyMessage}
+          action={{ label: t.create, icon: Plus, onPress: openSheet }}
+        />
+      );
+    }
     return (
-      <View style={styles.centered}>
-        <ActivityIndicator size="large" color="#e94560" />
-      </View>
+      <>
+        {isOffline ? (
+          <OfflineNote message={t.needsNetwork} />
+        ) : null}
+        <View style={styles.list}>
+          {teams.map((team, index) => {
+            const isOwner = !!userId && team.ownerId === userId;
+            return (
+              <Animated.View
+                key={team.id}
+                entering={enter()}
+                style={index > 0 ? styles.divider : undefined}
+              >
+                <Pressable
+                  onPress={() =>
+                    navigation.navigate('TeamDetail', { teamId: team.id })
+                  }
+                  pressScale={1}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${t.openTeam(team.name)}. ${t.members(
+                    team.memberCount,
+                  )}${isOwner ? `. ${t.youOwn}` : ''}`}
+                  style={styles.row}
+                >
+                  <Avatar name={team.name} size={44} />
+                  <View style={styles.rowText}>
+                    <Text variant="bodyStrong" numberOfLines={1}>
+                      {team.name}
+                    </Text>
+                    <Text variant="label" color="inkMuted" numberOfLines={1}>
+                      {t.members(team.memberCount)}
+                      {!isOwner && team.ownerName
+                        ? ` · ${t.createdBy(team.ownerName)}`
+                        : ''}
+                    </Text>
+                  </View>
+                  {isOwner ? <Chip label={t.owner} /> : null}
+                  <ChevronRight
+                    size={20}
+                    color={theme.colors.inkFaint}
+                    strokeWidth={1.75}
+                  />
+                </Pressable>
+              </Animated.View>
+            );
+          })}
+        </View>
+      </>
     );
-  }
+  };
 
   return (
-    <View style={styles.container}>
-      {/* Header */}
-      <View style={styles.header}>
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => navigation.goBack()}
-          hitSlop={HIT_SLOP}
-          accessibilityRole="button"
-          accessibilityLabel="Volver">
-          <Text style={styles.backButtonText}>{'<'}</Text>
-        </TouchableOpacity>
-        <Text style={styles.headerTitle}>Equipos</Text>
-        <TouchableOpacity
-          style={styles.addButton}
-          onPress={() => setShowCreateModal(true)}
-          hitSlop={{top: 6, bottom: 6, left: 6, right: 6}}
-          accessibilityRole="button"
-          accessibilityLabel="Crear equipo">
-          <Text style={styles.addButtonText}>+</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Team List */}
-      <RefreshErrorBanner error={error} hasData={teams.length > 0} onRetry={handleRefresh} />
-      <FlatList
-        data={teams}
-        renderItem={renderTeamItem}
-        keyExtractor={item => item.id}
-        contentContainerStyle={[
-          styles.listContent,
-          teams.length === 0 && styles.listContentEmpty,
-        ]}
-        refreshControl={
+    <Screen
+      scroll
+      contentStyle={styles.content}
+      scrollProps={{
+        refreshControl: (
           <RefreshControl
             refreshing={refreshing}
             onRefresh={handleRefresh}
-            tintColor="#e94560"
+            tintColor={theme.colors.inkMuted}
           />
-        }
-        ListEmptyComponent={
-          error ? (
-            <View style={styles.emptyState}>
-              <Text style={styles.emptyIcon}>⚠️</Text>
-              <Text style={styles.emptyTitle}>
-                No se pudieron cargar los equipos
-              </Text>
-              <Text style={styles.emptyText}>{error}</Text>
-              <TouchableOpacity
-                style={styles.createButton}
-                onPress={handleRefresh}
-                accessibilityRole="button">
-                <Text style={styles.createButtonText}>Reintentar</Text>
-              </TouchableOpacity>
-            </View>
-          ) : (
-            <View style={styles.emptyState}>
-              <Text style={styles.emptyIcon}>👥</Text>
-              <Text style={styles.emptyTitle}>Sin equipos</Text>
-              <Text style={styles.emptyText}>
-                Crea un equipo para compartir cajas con tu familia o
-                compañeros
-              </Text>
-              <TouchableOpacity
-                style={styles.createButton}
-                onPress={() => setShowCreateModal(true)}
-                accessibilityRole="button">
-                <Text style={styles.createButtonText}>Crear equipo</Text>
-              </TouchableOpacity>
-            </View>
-          )
+        ),
+      }}
+    >
+      <Header
+        title={t.title}
+        subtitle={t.subtitle}
+        back
+        right={
+          teams.length > 0 ? (
+            <IconButton
+              icon={Plus}
+              accessibilityLabel={t.create}
+              variant="tonal"
+              onPress={openSheet}
+            />
+          ) : undefined
         }
       />
+      {renderBody()}
 
-      {/* Create Team Modal */}
-      <Modal
-        visible={showCreateModal}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setShowCreateModal(false)}>
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>Crear equipo</Text>
-            <TextInput
-              style={styles.modalInput}
-              placeholder="Nombre del equipo"
-              placeholderTextColor="#666"
-              value={newTeamName}
-              onChangeText={setNewTeamName}
-              autoFocus
-            />
-            <View style={styles.modalButtons}>
-              <TouchableOpacity
-                style={styles.modalCancelButton}
-                onPress={() => {
-                  setShowCreateModal(false);
-                  setNewTeamName('');
-                }}>
-                <Text style={styles.modalCancelText}>Cancelar</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[
-                  styles.modalCreateButton,
-                  creating && styles.modalButtonDisabled,
-                ]}
-                onPress={handleCreateTeam}
-                disabled={creating}>
-                {creating ? (
-                  <ActivityIndicator size="small" color="#fff" />
-                ) : (
-                  <Text style={styles.modalCreateText}>Crear</Text>
-                )}
-              </TouchableOpacity>
-            </View>
-          </View>
+      <Sheet visible={sheetOpen} onClose={closeSheet} title={t.createSheetTitle}>
+        <View style={styles.sheetBody}>
+          <Field
+            label={t.nameLabel}
+            placeholder={t.namePlaceholder}
+            value={name}
+            onChangeText={text => {
+              setName(text);
+              if (nameError) {
+                setNameError(null);
+              }
+            }}
+            error={nameError}
+            autoFocus
+            autoCapitalize="words"
+            returnKeyType="done"
+            onSubmitEditing={handleCreate}
+            editable={!creating}
+          />
+          {isOffline ? (
+            <Text variant="label" color="inkMuted">
+              {t.needsNetwork}
+            </Text>
+          ) : null}
+          <Button
+            label={t.submitCreate}
+            onPress={handleCreate}
+            loading={creating}
+            loadingLabel={t.creating}
+            disabled={isOffline}
+            fullWidth
+          />
         </View>
-      </Modal>
-    </View>
+      </Sheet>
+    </Screen>
   );
 };
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#1a1a2e',
-  },
-  centered: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#1a1a2e',
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    padding: 20,
-    paddingTop: 60,
-    backgroundColor: '#16213e',
-  },
-  backButton: {
-    width: 40,
-    height: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  backButtonText: {
-    color: '#fff',
-    fontSize: 24,
-    fontWeight: 'bold',
-  },
-  headerTitle: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  addButton: {
-    width: 40,
-    height: 40,
-    backgroundColor: '#e94560',
-    borderRadius: 20,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  addButtonText: {
-    color: '#fff',
-    fontSize: 24,
-    fontWeight: 'bold',
-  },
-  listContentEmpty: {
-    flexGrow: 1,
-  },
-  listContent: {
-    padding: 16,
-  },
-  teamCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#16213e',
-    borderRadius: 12,
-    padding: 16,
-    marginBottom: 12,
-  },
-  teamIcon: {
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    backgroundColor: '#e94560',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 16,
-  },
-  teamIconText: {
-    color: '#fff',
-    fontSize: 24,
-    fontWeight: 'bold',
-  },
-  teamInfo: {
-    flex: 1,
-  },
-  teamName: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '600',
-    marginBottom: 4,
-  },
-  teamMeta: {
-    color: '#888',
-    fontSize: 14,
-  },
-  teamOwner: {
-    color: '#666',
-    fontSize: 12,
-    marginTop: 2,
-  },
-  chevron: {
-    color: '#666',
-    fontSize: 20,
-  },
-  emptyState: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 40,
-  },
-  emptyIcon: {
-    fontSize: 60,
-    marginBottom: 16,
-  },
-  emptyTitle: {
-    color: '#fff',
-    fontSize: 20,
-    fontWeight: '600',
-    marginBottom: 8,
-  },
-  emptyText: {
-    color: '#888',
-    fontSize: 14,
-    textAlign: 'center',
-    marginBottom: 24,
-  },
-  createButton: {
-    backgroundColor: '#e94560',
-    paddingHorizontal: 24,
-    paddingVertical: 12,
-    borderRadius: 8,
-  },
-  createButtonText: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.7)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  modalContent: {
-    backgroundColor: '#16213e',
-    borderRadius: 16,
-    padding: 24,
-    width: '85%',
-  },
-  modalTitle: {
-    color: '#fff',
-    fontSize: 20,
-    fontWeight: '600',
-    marginBottom: 20,
-    textAlign: 'center',
-  },
-  modalInput: {
-    backgroundColor: '#0f3460',
-    borderRadius: 12,
-    padding: 16,
-    color: '#fff',
-    fontSize: 16,
-    marginBottom: 20,
-  },
-  modalButtons: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-  },
-  modalCancelButton: {
-    flex: 1,
-    padding: 14,
-    marginRight: 8,
-    borderRadius: 8,
-    backgroundColor: '#0f3460',
-    alignItems: 'center',
-  },
-  modalCancelText: {
-    color: '#888',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  modalCreateButton: {
-    flex: 1,
-    padding: 14,
-    marginLeft: 8,
-    borderRadius: 8,
-    backgroundColor: '#e94560',
-    alignItems: 'center',
-  },
-  modalButtonDisabled: {
-    opacity: 0.6,
-  },
-  modalCreateText: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-});
+const makeStyles = (theme: Theme) =>
+  StyleSheet.create({
+    content: { gap: theme.space.lg, paddingBottom: theme.space.xxxl, flexGrow: 1 },
+    skeletons: { gap: theme.space.md },
+    list: {
+      backgroundColor: theme.colors.surface,
+      borderWidth: 1,
+      borderColor: theme.colors.line,
+      borderRadius: theme.radius.card,
+      overflow: 'hidden',
+    },
+    divider: { borderTopWidth: 1, borderTopColor: theme.colors.line },
+    row: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: theme.space.md,
+      minHeight: 72,
+      paddingHorizontal: theme.space.lg,
+      paddingVertical: theme.space.md,
+    },
+    rowText: { flex: 1, gap: 2 },
+    sheetBody: { gap: theme.space.lg },
+  });

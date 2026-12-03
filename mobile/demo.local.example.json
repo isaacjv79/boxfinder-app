@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "dataset": "full",
+  "latencyMs": 250,
+  "hangPattern": null,
+  "networkDownAfterLoad": false,
+  "initialRoute": [
+    { "name": "Main", "tab": "Home" }
+  ]
+}

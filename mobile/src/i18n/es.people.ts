@@ -1,0 +1,148 @@
+/**
+ * Textos de Prestados, Yo, Equipos y Detalle de equipo.
+ * Sección de `es.ts` (`es.people`); no se importa directo.
+ */
+export const people = {
+  borrowed: {
+    title: 'Prestados',
+    subtitle: 'Lo que tienes fuera de casa',
+    articles: (n: number) => (n === 1 ? 'artículo' : 'artículos'),
+    persons: (n: number) => (n === 1 ? 'persona' : 'personas'),
+    summaryLabel: (items: number, persons: number) =>
+      `${items} ${items === 1 ? 'artículo' : 'artículos'} prestados a ${persons} ${
+        persons === 1 ? 'persona' : 'personas'
+      }`,
+    unknownPerson: 'Sin nombre',
+    itemsCount: (n: number) => (n === 1 ? '1 artículo' : `${n} artículos`),
+    inBox: (name: string) => `En ${name}`,
+    returned: 'Devuelto',
+    returnLabel: (name: string) => `Marcar ${name} como devuelto`,
+    returnedToast: (name: string) => `${name} está de vuelta`,
+    returnError: 'No se pudo marcar como devuelto',
+    needsNetwork: 'Para marcar un artículo como devuelto necesitas conexión.',
+    emptyTitle: 'Nada prestado',
+    emptyMessage:
+      'Cuando prestes algo, aparecerá aquí con el nombre de quien lo tiene.',
+    errorTitle: 'No se pudieron cargar los préstamos',
+    refreshError: 'No se pudo actualizar',
+    today: 'Hoy',
+    yesterday: 'Ayer',
+    daysAgo: (n: number) => `Hace ${n} días`,
+    weekAgo: 'Hace 1 semana',
+    weeksAgo: (n: number) => `Hace ${n} semanas`,
+    openItem: (name: string) => `Abrir ${name}`,
+  },
+  profile: {
+    title: 'Yo',
+    teams: 'Equipos',
+    teamsHint: 'Cajas compartidas con tu familia',
+    sectionTeams: 'Compartir',
+    sectionSync: 'Sincronización',
+    syncOk: 'Todo está al día',
+    syncOffline: 'Sin conexión',
+    syncOfflinePending: (n: number) =>
+      n === 1
+        ? 'Sin conexión. 1 cambio espera a que vuelva la red.'
+        : `Sin conexión. ${n} cambios esperan a que vuelva la red.`,
+    syncPending: (n: number) =>
+      n === 1 ? '1 cambio por sincronizar' : `${n} cambios por sincronizar`,
+    syncFailed: (n: number) =>
+      n === 1
+        ? '1 cambio no se pudo guardar'
+        : `${n} cambios no se pudieron guardar`,
+    syncCached: 'Mostrando datos guardados en el teléfono',
+    syncNow: 'Sincronizar ahora',
+    syncing: 'Sincronizando',
+    syncDone: (n: number) =>
+      n === 1 ? '1 cambio sincronizado' : `${n} cambios sincronizados`,
+    syncNothing: 'No había nada que sincronizar',
+    syncError: 'No se pudo sincronizar. Inténtalo de nuevo.',
+    sectionAccount: 'Cuenta',
+    logout: 'Cerrar sesión',
+    deleteAccount: 'Borrar cuenta',
+    sectionAbout: 'Acerca de',
+    version: 'Versión',
+    aboutText:
+      'BoxFinder te ayuda a encontrar lo que guardaste: escanea la etiqueta de una caja, fotografía sus artículos y búscalos cuando los necesites.',
+    avatarLabel: (name: string) => `Cuenta de ${name}`,
+    logoutTitle: 'Cerrar sesión',
+    logoutPendingMessage:
+      'Tienes cambios sin sincronizar. Si cierras sesión ahora se perderán. ¿Quieres cerrar sesión de todos modos?',
+    logoutPendingConfirm: 'Cerrar y perder cambios',
+    deleteTitle: 'Borrar cuenta',
+    deleteWarning:
+      'Esta acción borrará para siempre tu cuenta y todos tus datos (cajas, artículos, equipos). No se puede deshacer.',
+    deleteContinue: 'Continuar',
+    deleteSheetTitle: 'Confirma con tu contraseña',
+    deleteSheetText:
+      'Para borrar tu cuenta para siempre, escribe tu contraseña.',
+    password: 'Contraseña',
+    passwordRequired: 'Escribe tu contraseña para confirmar.',
+    deleteConfirm: 'Borrar mi cuenta',
+    deleting: 'Eliminando',
+  },
+  teams: {
+    title: 'Equipos',
+    subtitle: 'Comparte cajas con quien vive contigo',
+    create: 'Crear equipo',
+    members: (n: number) => (n === 1 ? '1 miembro' : `${n} miembros`),
+    owner: 'Dueño',
+    youOwn: 'Eres el dueño',
+    createdBy: (name: string) => `Creado por ${name}`,
+    openTeam: (name: string) => `Abrir equipo ${name}`,
+    emptyTitle: 'Aún no tienes equipos',
+    emptyMessage:
+      'Crea un equipo para compartir cajas con tu familia o compañeros.',
+    errorTitle: 'No se pudieron cargar los equipos',
+    needsNetwork: 'Los equipos necesitan conexión para crearse o cambiarse.',
+    createSheetTitle: 'Crear equipo',
+    nameLabel: 'Nombre del equipo',
+    namePlaceholder: 'Familia, Taller, Mudanza',
+    nameRequired: 'Escribe un nombre para el equipo.',
+    createdToast: (name: string) => `Equipo ${name} creado`,
+    createError: 'No se pudo crear el equipo',
+    submitCreate: 'Crear',
+    creating: 'Creando',
+  },
+  teamDetail: {
+    notFound: 'Equipo no encontrado',
+    errorTitle: 'No se pudo cargar el equipo',
+    refreshError: 'No se pudo actualizar el equipo',
+    membersTitle: 'Miembros',
+    invite: 'Invitar',
+    noName: 'Sin nombre',
+    noMembers: 'Este equipo todavía no tiene miembros.',
+    roleAdmin: 'Admin',
+    roleViewer: 'Solo lectura',
+    roleMember: 'Miembro',
+    inviteSheetTitle: 'Invitar miembro',
+    inviteHint: 'Escribe el correo de alguien que ya tenga cuenta en BoxFinder.',
+    emailLabel: 'Correo',
+    emailPlaceholder: 'nombre@ejemplo.com',
+    emailRequired: 'Escribe un correo.',
+    emailInvalid: 'Ese correo no parece válido.',
+    sendInvite: 'Agregar al equipo',
+    inviting: 'Agregando',
+    invitedToast: (who: string) => `${who} se unió al equipo`,
+    inviteError: 'No se pudo invitar al miembro',
+    removeMember: (who: string) => `Quitar a ${who}`,
+    holdToRemove: 'Mantén para quitar',
+    removedToast: (who: string) => `${who} ya no está en el equipo`,
+    removeError: 'No se pudo quitar al miembro',
+    removeSheetTitle: (who: string) => `Quitar a ${who}`,
+    removeSheetText: 'Dejará de ver las cajas compartidas con este equipo.',
+    leaveMember: 'Salir del equipo',
+    leaveSheetTitle: 'Salir del equipo',
+    leaveSheetText: 'Dejarás de ver las cajas compartidas con este equipo.',
+    holdToLeave: 'Mantén para salir',
+    leftToast: (name: string) => `Saliste del equipo ${name}`,
+    deleteTeam: 'Borrar equipo',
+    holdToDelete: 'Mantén para borrar el equipo',
+    deleteText:
+      'Las cajas compartidas volverán a ser privadas. No se puede deshacer.',
+    deletedToast: (name: string) => `Equipo ${name} eliminado`,
+    deleteError: 'No se pudo borrar el equipo',
+    needsNetwork: 'Sin conexión: no puedes cambiar el equipo hasta que vuelva la red.',
+    you: 'Tú',
+  },
+} as const;

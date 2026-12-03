@@ -74,5 +74,14 @@
 	<false/>
 	<key>CFBundleIconName</key>
 	<string>AppIcon</string>
+	<key>UIAppFonts</key>
+	<array>
+		<string>BricolageGrotesque-SemiBold.ttf</string>
+		<string>InstrumentSans-Regular.ttf</string>
+		<string>BricolageGrotesque-Bold.ttf</string>
+		<string>InstrumentSans-SemiBold.ttf</string>
+		<string>InstrumentSans-Medium.ttf</string>
+		<string>JetBrainsMono-Medium.ttf</string>
+	</array>
 </dict>
 </plist>

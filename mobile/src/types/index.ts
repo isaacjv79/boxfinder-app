@@ -129,26 +129,3 @@ export interface SearchResult {
   items: Item[];
   query: string;
 }
-
-// Navigation types
-export type RootStackParamList = {
-  Login: undefined;
-  Register: undefined;
-  Main: undefined;
-  ContainerDetail: { containerId: string };
-  EditContainer: { container: Container };
-  AddItems: { containerId: string; qrCode: string };
-  EditItem: { item: Item };
-  BorrowedItems: undefined;
-  Teams: undefined;
-  TeamDetail: { teamId: string };
-  Search: undefined;
-  QRScanner: undefined;
-};
-
-export type MainTabParamList = {
-  Home: undefined;
-  Scanner: undefined;
-  SearchTab: undefined;
-  Settings: undefined;
-};
