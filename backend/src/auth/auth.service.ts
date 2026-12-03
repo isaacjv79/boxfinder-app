@@ -16,13 +16,11 @@ export class AuthService {
   ) {}
 
   async register(dto: RegisterDto): Promise<AuthResponse> {
-    // Check if user exists
-    const existingUser = await this.prisma.user.findUnique({
-      where: { email: dto.email },
-    });
+    const email = normalizeEmail(dto.email);
+    const existingUser = await this.findByEmail(email);
 
     if (existingUser) {
-      throw new ConflictException('Email already registered');
+      throw new ConflictException('Ese correo ya está registrado');
     }
 
     // Hash password
@@ -31,7 +29,7 @@ export class AuthService {
     // Create user
     const user = await this.prisma.user.create({
       data: {
-        email: dto.email,
+        email,
         password: hashedPassword,
         name: dto.name,
       },
@@ -51,20 +49,17 @@ export class AuthService {
   }
 
   async login(dto: LoginDto): Promise<AuthResponse> {
-    // Find user
-    const user = await this.prisma.user.findUnique({
-      where: { email: dto.email },
-    });
+    const user = await this.findByEmail(normalizeEmail(dto.email));
 
     if (!user) {
-      throw new UnauthorizedException('Invalid credentials');
+      throw new UnauthorizedException('Correo o contraseña incorrectos');
     }
 
     // Verify password
     const isPasswordValid = await bcrypt.compare(dto.password, user.password);
 
     if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid credentials');
+      throw new UnauthorizedException('Correo o contraseña incorrectos');
     }
 
     // Generate token
@@ -87,7 +82,18 @@ export class AuthService {
     });
   }
 
-  async deleteAccount(userId: string): Promise<{ message: string }> {
+  async deleteAccount(
+    userId: string,
+    password: string,
+  ): Promise<{ message: string }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { password: true },
+    });
+    if (!user || !(await bcrypt.compare(password, user.password))) {
+      throw new UnauthorizedException('Contraseña incorrecta');
+    }
+
     // Delete all user data (cascading deletes handled by Prisma)
     await this.prisma.$transaction(async (tx) => {
       // Delete items in user's containers
@@ -116,10 +122,24 @@ export class AuthService {
       });
     });
 
-    return { message: 'Account deleted successfully' };
+    return { message: 'Cuenta eliminada' };
+  }
+
+  /** Exacto primero; si no, insensible a mayúsculas (cuentas viejas). */
+  private async findByEmail(email: string) {
+    const exact = await this.prisma.user.findUnique({ where: { email } });
+    if (exact) return exact;
+    return this.prisma.user.findFirst({
+      where: { email: { equals: email, mode: 'insensitive' } },
+      orderBy: { createdAt: 'asc' },
+    });
   }
 
   private generateToken(userId: string, email: string): string {
     return this.jwtService.sign({ sub: userId, email });
   }
+}
+
+function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
 }

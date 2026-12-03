@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useState, useRef} from 'react';
 import {
   View,
   Text,
@@ -11,18 +11,40 @@ import {
 } from 'react-native';
 import {useRoute, useNavigation, RouteProp} from '@react-navigation/native';
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
+import {
+  launchCamera,
+  launchImageLibrary,
+  ImagePickerResponse,
+} from 'react-native-image-picker';
 import {RootStackParamList, Item} from '../types';
 import {api} from '../services/api';
+import {describeApiError} from '../services/errors';
+import {HIT_SLOP} from '../components/hitSlop';
 
 type RouteProps = RouteProp<RootStackParamList, 'AddItems'>;
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
 interface AddedItem {
+  /** Id local de la fila (no depende de la uri ni del índice). */
+  localId: string;
   imageUri: string;
   item?: Item;
   loading: boolean;
   error?: string;
+}
+
+function pickerErrorMessage(result: ImagePickerResponse): string | null {
+  if (!result.errorCode) {
+    return null;
+  }
+  switch (result.errorCode) {
+    case 'camera_unavailable':
+      return 'La cámara no está disponible en este dispositivo.';
+    case 'permission':
+      return 'BoxFinder no tiene permiso para usar la cámara o la fototeca. Actívalo en Ajustes.';
+    default:
+      return result.errorMessage || 'No se pudo obtener la foto.';
+  }
 }
 
 export const AddItemsScreen: React.FC = () => {
@@ -30,6 +52,14 @@ export const AddItemsScreen: React.FC = () => {
   const navigation = useNavigation<NavigationProp>();
   const [addedItems, setAddedItems] = useState<AddedItem[]>([]);
   const [processing, setProcessing] = useState(false);
+  const nextId = useRef(0);
+
+  const showPickerError = (result: ImagePickerResponse) => {
+    const message = pickerErrorMessage(result);
+    if (message) {
+      Alert.alert('Foto', message);
+    }
+  };
 
   const handleTakePhoto = async () => {
     const result = await launchCamera({
@@ -39,6 +69,7 @@ export const AddItemsScreen: React.FC = () => {
       maxHeight: 1024,
       includeBase64: true,
     });
+    showPickerError(result);
 
     if (result.assets?.[0]?.base64 && result.assets[0].uri) {
       await processImage(result.assets[0].uri, result.assets[0].base64);
@@ -54,6 +85,7 @@ export const AddItemsScreen: React.FC = () => {
       includeBase64: true,
       selectionLimit: 5,
     });
+    showPickerError(result);
 
     if (result.assets) {
       for (const asset of result.assets) {
@@ -64,13 +96,16 @@ export const AddItemsScreen: React.FC = () => {
     }
   };
 
-  const processImage = async (uri: string, base64: string) => {
-    const newItem: AddedItem = {
-      imageUri: uri,
-      loading: true,
-    };
+  const updateRow = (localId: string, patch: Partial<AddedItem>) => {
+    setAddedItems(prev =>
+      prev.map(i => (i.localId === localId ? {...i, ...patch} : i)),
+    );
+  };
 
-    setAddedItems(prev => [...prev, newItem]);
+  const processImage = async (uri: string, base64: string) => {
+    nextId.current += 1;
+    const localId = `row-${nextId.current}`;
+    setAddedItems(prev => [...prev, {localId, imageUri: uri, loading: true}]);
     setProcessing(true);
 
     try {
@@ -78,44 +113,40 @@ export const AddItemsScreen: React.FC = () => {
         containerId: route.params.containerId,
         imageBase64: base64,
       });
-
-      setAddedItems(prev =>
-        prev.map(i =>
-          i.imageUri === uri ? {...i, item, loading: false} : i,
-        ),
-      );
+      updateRow(localId, {item, loading: false});
     } catch (err: unknown) {
-      const errorMessage = err instanceof Error ? err.message : 'Error al procesar imagen';
-      setAddedItems(prev =>
-        prev.map(i =>
-          i.imageUri === uri
-            ? {...i, loading: false, error: errorMessage}
-            : i,
-        ),
-      );
+      updateRow(localId, {loading: false, error: describeApiError(err).message});
     } finally {
       setProcessing(false);
     }
   };
 
-  const handleRemoveItem = async (index: number) => {
-    const item = addedItems[index];
-    if (item.item) {
+  const handleRemoveItem = async (row: AddedItem) => {
+    if (row.loading) {
+      return;
+    }
+    if (row.item) {
       try {
-        await api.deleteItem(item.item.id);
+        await api.deleteItem(row.item.id, row.item.containerId || route.params.containerId);
       } catch (error) {
-        console.error('Error deleting item:', error);
+        Alert.alert(
+          'No se pudo quitar el artículo',
+          describeApiError(error).message,
+        );
+        return;
       }
     }
-    setAddedItems(prev => prev.filter((_, i) => i !== index));
+    setAddedItems(prev => prev.filter(i => i.localId !== row.localId));
   };
 
   const handleDone = () => {
     const successCount = addedItems.filter(i => i.item).length;
     if (successCount > 0) {
       Alert.alert(
-        'Articulos Agregados',
-        `Se agregaron ${successCount} articulo(s) exitosamente`,
+        'Artículos agregados',
+        successCount === 1
+          ? 'Se agregó 1 artículo.'
+          : `Se agregaron ${successCount} artículos.`,
         [{text: 'OK', onPress: () => navigation.goBack()}],
       );
     } else {
@@ -128,11 +159,18 @@ export const AddItemsScreen: React.FC = () => {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => navigation.goBack()}>
+          onPress={() => navigation.goBack()}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel="Volver">
           <Text style={styles.backButtonText}>{'<'}</Text>
         </TouchableOpacity>
-        <Text style={styles.title}>Agregar Articulos</Text>
-        <TouchableOpacity style={styles.doneButton} onPress={handleDone}>
+        <Text style={styles.title}>Agregar artículos</Text>
+        <TouchableOpacity
+          style={styles.doneButton}
+          onPress={handleDone}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button">
           <Text style={styles.doneButtonText}>Listo</Text>
         </TouchableOpacity>
       </View>
@@ -141,27 +179,29 @@ export const AddItemsScreen: React.FC = () => {
         <TouchableOpacity
           style={styles.cameraButton}
           onPress={handleTakePhoto}
-          disabled={processing}>
+          disabled={processing}
+          accessibilityRole="button">
           <Text style={styles.cameraIcon}>📷</Text>
-          <Text style={styles.cameraButtonText}>Tomar Foto</Text>
+          <Text style={styles.cameraButtonText}>Tomar foto</Text>
         </TouchableOpacity>
 
         <TouchableOpacity
           style={[styles.cameraButton, styles.galleryButton]}
           onPress={handleSelectFromGallery}
-          disabled={processing}>
+          disabled={processing}
+          accessibilityRole="button">
           <Text style={styles.cameraIcon}>🖼️</Text>
-          <Text style={styles.cameraButtonText}>Galeria</Text>
+          <Text style={styles.cameraButtonText}>Galería</Text>
         </TouchableOpacity>
       </View>
 
       <Text style={styles.hint}>
-        La IA identificara automaticamente cada articulo
+        La IA identificará automáticamente cada artículo
       </Text>
 
       <ScrollView style={styles.itemsList}>
-        {addedItems.map((item, index) => (
-          <View key={index} style={styles.addedItem}>
+        {addedItems.map(item => (
+          <View key={item.localId} style={styles.addedItem}>
             <Image source={{uri: item.imageUri}} style={styles.itemImage} />
             <View style={styles.itemInfo}>
               {item.loading ? (
@@ -174,7 +214,7 @@ export const AddItemsScreen: React.FC = () => {
               ) : item.item ? (
                 <>
                   <Text style={styles.itemName}>{item.item.name}</Text>
-                  {item.item.category && (
+                  {!!item.item.category && (
                     <Text style={styles.itemCategory}>{item.item.category}</Text>
                   )}
                   {item.item.aiConfidence != null && item.item.aiConfidence > 0 && (
@@ -186,8 +226,13 @@ export const AddItemsScreen: React.FC = () => {
               ) : null}
             </View>
             <TouchableOpacity
-              style={styles.removeButton}
-              onPress={() => handleRemoveItem(index)}>
+              style={[styles.removeButton, item.loading && styles.removeButtonDisabled]}
+              onPress={() => handleRemoveItem(item)}
+              disabled={item.loading}
+              hitSlop={HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityLabel="Quitar artículo"
+              accessibilityState={{disabled: item.loading}}>
               <Text style={styles.removeButtonText}>x</Text>
             </TouchableOpacity>
           </View>
@@ -198,7 +243,7 @@ export const AddItemsScreen: React.FC = () => {
         <View style={styles.emptyState}>
           <Text style={styles.emptyIcon}>📦</Text>
           <Text style={styles.emptyText}>
-            Toma fotos de los articulos que quieres guardar
+            Toma fotos de los artículos que quieres guardar
           </Text>
         </View>
       )}
@@ -326,6 +371,9 @@ const styles = StyleSheet.create({
     width: 40,
     justifyContent: 'center',
     alignItems: 'center',
+  },
+  removeButtonDisabled: {
+    opacity: 0.3,
   },
   removeButtonText: {
     color: '#888',

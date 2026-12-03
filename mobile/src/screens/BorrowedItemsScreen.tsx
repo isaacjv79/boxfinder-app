@@ -14,6 +14,38 @@ import {useNavigation, useFocusEffect} from '@react-navigation/native';
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {RootStackParamList, Item} from '../types';
 import {api} from '../services/api';
+import {describeApiError} from '../services/errors';
+import {HIT_SLOP} from '../components/hitSlop';
+import {RefreshErrorBanner} from '../components/RefreshErrorBanner';
+
+const MS_PER_DAY = 1000 * 60 * 60 * 24;
+
+/** Días de calendario entre la fecha y hoy (hora local). */
+export function calendarDaysAgo(date: Date, now: Date = new Date()): number {
+  const start = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  // round: absorbe el cambio de horario de verano (23 o 25 h).
+  return Math.round((today.getTime() - start.getTime()) / MS_PER_DAY);
+}
+
+export function formatBorrowedDate(dateString: string | null, now: Date = new Date()): string {
+  if (!dateString) {
+    return '';
+  }
+  const date = new Date(dateString);
+  if (isNaN(date.getTime())) {
+    return '';
+  }
+  const days = calendarDaysAgo(date, now);
+  if (days <= 0) return 'Hoy';
+  if (days === 1) return 'Ayer';
+  if (days < 7) return `Hace ${days} días`;
+  if (days < 30) {
+    const weeks = Math.floor(days / 7);
+    return weeks === 1 ? 'Hace 1 semana' : `Hace ${weeks} semanas`;
+  }
+  return date.toLocaleDateString();
+}
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
@@ -22,23 +54,25 @@ export const BorrowedItemsScreen: React.FC = () => {
   const [items, setItems] = useState<Item[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const loadBorrowedItems = async () => {
+  const loadBorrowedItems = useCallback(async () => {
     try {
       const data = await api.getBorrowedItems();
       setItems(data);
-    } catch (error) {
-      Alert.alert('Error', 'No se pudieron cargar los articulos prestados');
+      setError(null);
+    } catch (err) {
+      setError(describeApiError(err).message);
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
       loadBorrowedItems();
-    }, []),
+    }, [loadBorrowedItems]),
   );
 
   const handleRefresh = () => {
@@ -48,19 +82,22 @@ export const BorrowedItemsScreen: React.FC = () => {
 
   const handleReturnItem = (item: Item) => {
     Alert.alert(
-      'Devolver Articulo',
-      `¿${item.borrowedTo} devolvio "${item.name}"?`,
+      'Devolver artículo',
+      `¿${item.borrowedTo || 'La persona'} devolvió "${item.name}"?`,
       [
         {text: 'Cancelar', style: 'cancel'},
         {
-          text: 'Si, devuelto',
+          text: 'Sí, devuelto',
           onPress: async () => {
             try {
               await api.returnItem(item.id);
               loadBorrowedItems();
-              Alert.alert('Exito', 'Articulo marcado como devuelto');
-            } catch (error) {
-              Alert.alert('Error', 'No se pudo actualizar el articulo');
+              Alert.alert('Listo', 'Artículo marcado como devuelto');
+            } catch (err) {
+              Alert.alert(
+                'No se pudo actualizar el artículo',
+                describeApiError(err).message,
+              );
             }
           },
         },
@@ -68,28 +105,22 @@ export const BorrowedItemsScreen: React.FC = () => {
     );
   };
 
-  const formatDate = (dateString: string | null) => {
-    if (!dateString) return '';
-    const date = new Date(dateString);
-    const now = new Date();
-    const diffTime = Math.abs(now.getTime() - date.getTime());
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-    if (diffDays === 0) return 'Hoy';
-    if (diffDays === 1) return 'Ayer';
-    if (diffDays < 7) return `Hace ${diffDays} dias`;
-    if (diffDays < 30) return `Hace ${Math.floor(diffDays / 7)} semanas`;
-    return date.toLocaleDateString();
-  };
-
   const renderItem = ({item}: {item: Item}) => (
     <TouchableOpacity
       style={styles.itemCard}
-      onPress={() => navigation.navigate('EditItem', {item})}>
-      <Image
-        source={{uri: item.thumbnailUrl || item.imageUrl}}
-        style={styles.itemImage}
-      />
+      onPress={() => navigation.navigate('EditItem', {item})}
+      accessibilityRole="button"
+      accessibilityLabel={item.name}>
+      {item.thumbnailUrl || item.imageUrl ? (
+        <Image
+          source={{uri: item.thumbnailUrl || item.imageUrl}}
+          style={styles.itemImage}
+        />
+      ) : (
+        <View style={[styles.itemImage, styles.imagePlaceholder]}>
+          <Text>📷</Text>
+        </View>
+      )}
       <View style={styles.itemInfo}>
         <Text style={styles.itemName} numberOfLines={1}>
           {item.name}
@@ -98,16 +129,16 @@ export const BorrowedItemsScreen: React.FC = () => {
           <Text style={styles.borrowedTo}>
             Prestado a: <Text style={styles.borrowedName}>{item.borrowedTo}</Text>
           </Text>
-          {item.borrowedAt && (
+          {!!item.borrowedAt && (
             <Text style={styles.borrowedDate}>
-              {formatDate(item.borrowedAt)}
+              {formatBorrowedDate(item.borrowedAt)}
             </Text>
           )}
         </View>
         <Text style={styles.itemLocation} numberOfLines={1}>
           📍 {item.containerName}
         </Text>
-        {item.borrowedNote && (
+        {!!item.borrowedNote && (
           <Text style={styles.borrowedNote} numberOfLines={1}>
             💬 {item.borrowedNote}
           </Text>
@@ -115,7 +146,9 @@ export const BorrowedItemsScreen: React.FC = () => {
       </View>
       <TouchableOpacity
         style={styles.returnButton}
-        onPress={() => handleReturnItem(item)}>
+        onPress={() => handleReturnItem(item)}
+        accessibilityRole="button"
+        accessibilityLabel={`Marcar ${item.name} como devuelto`}>
         <Text style={styles.returnButtonText}>✓</Text>
       </TouchableOpacity>
     </TouchableOpacity>
@@ -135,10 +168,13 @@ export const BorrowedItemsScreen: React.FC = () => {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => navigation.goBack()}>
+          onPress={() => navigation.goBack()}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel="Volver">
           <Text style={styles.backButtonText}>{'<'}</Text>
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>Articulos Prestados</Text>
+        <Text style={styles.headerTitle}>Artículos prestados</Text>
         <View style={styles.placeholder} />
       </View>
 
@@ -148,7 +184,7 @@ export const BorrowedItemsScreen: React.FC = () => {
           <View style={styles.statItem}>
             <Text style={styles.statNumber}>{items.length}</Text>
             <Text style={styles.statLabel}>
-              {items.length === 1 ? 'articulo' : 'articulos'}
+              {items.length === 1 ? 'artículo' : 'artículos'}
             </Text>
           </View>
           <View style={styles.statDivider} />
@@ -166,30 +202,49 @@ export const BorrowedItemsScreen: React.FC = () => {
       )}
 
       {/* Items List */}
-      {items.length === 0 ? (
-        <View style={styles.emptyState}>
-          <Text style={styles.emptyIcon}>🎉</Text>
-          <Text style={styles.emptyTitle}>Sin prestamos</Text>
-          <Text style={styles.emptyText}>
-            No tienes articulos prestados. Cuando prestes algo, aparecera aqui
-            para que no lo olvides.
-          </Text>
-        </View>
-      ) : (
-        <FlatList
-          data={items}
-          renderItem={renderItem}
-          keyExtractor={item => item.id}
-          contentContainerStyle={styles.listContent}
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={handleRefresh}
-              tintColor="#e94560"
-            />
-          }
-        />
-      )}
+      <RefreshErrorBanner error={error} hasData={items.length > 0} onRetry={handleRefresh} />
+      <FlatList
+        data={items}
+        renderItem={renderItem}
+        keyExtractor={item => item.id}
+        contentContainerStyle={[
+          styles.listContent,
+          items.length === 0 && styles.listContentEmpty,
+        ]}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
+            tintColor="#e94560"
+          />
+        }
+        ListEmptyComponent={
+          error ? (
+            <View style={styles.emptyState}>
+              <Text style={styles.emptyIcon}>⚠️</Text>
+              <Text style={styles.emptyTitle}>
+                No se pudieron cargar los préstamos
+              </Text>
+              <Text style={styles.emptyText}>{error}</Text>
+              <TouchableOpacity
+                style={styles.retryButton}
+                onPress={handleRefresh}
+                accessibilityRole="button">
+                <Text style={styles.retryButtonText}>Reintentar</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={styles.emptyState}>
+              <Text style={styles.emptyIcon}>🎉</Text>
+              <Text style={styles.emptyTitle}>Sin préstamos</Text>
+              <Text style={styles.emptyText}>
+                No tienes artículos prestados. Cuando prestes algo, aparecerá
+                aquí para que no lo olvides.
+              </Text>
+            </View>
+          )
+        }
+      />
     </View>
   );
 };
@@ -263,6 +318,25 @@ const styles = StyleSheet.create({
   },
   listContent: {
     padding: 16,
+  },
+  listContentEmpty: {
+    flexGrow: 1,
+  },
+  imagePlaceholder: {
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  retryButton: {
+    marginTop: 20,
+    backgroundColor: '#e94560',
+    paddingHorizontal: 30,
+    paddingVertical: 14,
+    borderRadius: 12,
+  },
+  retryButtonText: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '600',
   },
   itemCard: {
     flexDirection: 'row',

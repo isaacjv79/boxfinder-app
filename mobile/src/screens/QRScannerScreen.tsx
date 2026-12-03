@@ -1,4 +1,4 @@
-import React, {useState, useEffect, useCallback} from 'react';
+import React, {useState, useEffect, useCallback, useRef} from 'react';
 import {
   View,
   Text,
@@ -7,6 +7,7 @@ import {
   Alert,
   Linking,
   ActivityIndicator,
+  AppState,
 } from 'react-native';
 import {useNavigation, useFocusEffect} from '@react-navigation/native';
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -14,105 +15,144 @@ import {
   Camera,
   useCameraDevice,
   useCodeScanner,
-  CameraPermissionStatus,
 } from 'react-native-vision-camera';
 import {RootStackParamList} from '../types';
 import {api} from '../services/api';
+import {describeApiError} from '../services/errors';
+import {extractQrUuid} from '../services/qr';
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
+type PermissionState = 'checking' | 'granted' | 'denied';
+
 export const QRScannerScreen: React.FC = () => {
   const navigation = useNavigation<NavigationProp>();
-  const [hasPermission, setHasPermission] = useState<boolean | null>(null);
+  const [permission, setPermission] = useState<PermissionState>('checking');
   const [isActive, setIsActive] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const device = useCameraDevice('back');
+  // Candado síncrono: el escáner dispara varias lecturas antes de re-renderizar.
+  const scanLock = useRef(false);
 
-  // Request camera permissions
-  useEffect(() => {
-    const requestPermissions = async () => {
-      const status = await Camera.requestCameraPermission();
-      setHasPermission(status === 'granted');
-    };
-    requestPermissions();
+  const releaseLock = useCallback(() => {
+    scanLock.current = false;
+    setIsProcessing(false);
   }, []);
 
-  // Activate camera when screen is focused
+  // Revisa (y si no se ha decidido, pide) el permiso de cámara.
+  const checkPermission = useCallback(async () => {
+    let status = Camera.getCameraPermissionStatus();
+    if (status === 'not-determined') {
+      status = await Camera.requestCameraPermission();
+    }
+    setPermission(status === 'granted' ? 'granted' : 'denied');
+  }, []);
+
+  useEffect(() => {
+    // Al volver de Ajustes la app regresa de segundo plano.
+    const sub = AppState.addEventListener('change', state => {
+      if (state === 'active') {
+        checkPermission();
+      }
+    });
+    return () => sub.remove();
+  }, [checkPermission]);
+
+  // Activa la cámara y re-revisa el permiso al enfocar la pantalla
   useFocusEffect(
     useCallback(() => {
+      checkPermission();
       setIsActive(true);
-      setIsProcessing(false);
+      releaseLock();
       return () => {
         setIsActive(false);
       };
-    }, []),
+    }, [checkPermission, releaseLock]),
   );
+
+  const goCreateContainer = (qrCode: string) => {
+    releaseLock();
+    // Home recibe la etiqueta y abre el formulario de alta ya vinculado.
+    (
+      navigation as unknown as {
+        navigate: (
+          name: 'Main',
+          params: {screen: 'Home'; params: {pendingQrCode: string}},
+        ) => void;
+      }
+    ).navigate('Main', {screen: 'Home', params: {pendingQrCode: qrCode}});
+  };
+
+  const handleQRCode = async (qrCode: string) => {
+    try {
+      const container = await api.getContainerByQr(qrCode);
+      releaseLock();
+      navigation.navigate('ContainerDetail', {containerId: container.id});
+    } catch (error) {
+      const info = describeApiError(error);
+      if (info.kind === 'notFound') {
+        Alert.alert(
+          'Etiqueta sin caja',
+          'Esta etiqueta todavía no está vinculada a ninguna caja. ¿Quieres crear una caja con esta etiqueta?',
+          [
+            {text: 'Cancelar', style: 'cancel', onPress: releaseLock},
+            {text: 'Crear caja', onPress: () => goCreateContainer(qrCode)},
+          ],
+          {cancelable: true, onDismiss: releaseLock},
+        );
+        return;
+      }
+      let title = 'Error';
+      let message = info.message;
+      if (info.kind === 'forbidden') {
+        title = 'Sin acceso';
+        message =
+          'Esta caja pertenece a otro usuario o a un equipo al que no perteneces.';
+      } else if (info.kind === 'network' || info.kind === 'timeout') {
+        title = 'Sin conexión';
+        message = 'Sin conexión o el servidor no responde. Intenta de nuevo.';
+      }
+      Alert.alert(title, message, [{text: 'OK', onPress: releaseLock}], {
+        cancelable: true,
+        onDismiss: releaseLock,
+      });
+    }
+  };
 
   // Handle QR code scan
   const codeScanner = useCodeScanner({
     codeTypes: ['qr'],
     onCodeScanned: codes => {
-      if (isProcessing || codes.length === 0) {
+      if (scanLock.current || codes.length === 0) {
         return;
       }
-
-      const qrCode = codes[0].value;
-      if (!qrCode) {
+      const raw = codes[0].value;
+      if (!raw) {
         return;
       }
-
+      scanLock.current = true;
       setIsProcessing(true);
+
+      const qrCode = extractQrUuid(raw);
+      if (!qrCode) {
+        Alert.alert(
+          'Código no reconocido',
+          'Este código no es una etiqueta de BoxFinder.',
+          [{text: 'OK', onPress: releaseLock}],
+          {cancelable: true, onDismiss: releaseLock},
+        );
+        return;
+      }
       handleQRCode(qrCode);
     },
   });
-
-  const handleQRCode = async (qrCode: string) => {
-    try {
-      // Try to find container by QR code
-      const container = await api.getContainerByQr(qrCode);
-
-      if (container) {
-        // Navigate to container detail
-        navigation.navigate('ContainerDetail', {containerId: container.id});
-      } else {
-        Alert.alert(
-          'No encontrado',
-          'No se encontro ningun contenedor con este codigo QR.',
-          [{text: 'OK', onPress: () => setIsProcessing(false)}],
-        );
-      }
-    } catch (error: any) {
-      // Check if it's a 404 (container not found)
-      if (error.response?.status === 404) {
-        Alert.alert(
-          'Contenedor no encontrado',
-          'Este codigo QR no corresponde a ningun contenedor. ¿Deseas crear uno nuevo?',
-          [
-            {text: 'Cancelar', onPress: () => setIsProcessing(false)},
-            {
-              text: 'Crear contenedor',
-              onPress: () => {
-                // Go back to home and show create modal
-                navigation.navigate('Main');
-                setIsProcessing(false);
-              },
-            },
-          ],
-        );
-      } else {
-        Alert.alert('Error', 'No se pudo procesar el codigo QR.', [
-          {text: 'OK', onPress: () => setIsProcessing(false)},
-        ]);
-      }
-    }
-  };
 
   const openSettings = () => {
     Linking.openSettings();
   };
 
   // Loading state
-  if (hasPermission === null) {
+  if (permission === 'checking') {
     return (
       <View style={styles.centered}>
         <ActivityIndicator size="large" color="#e94560" />
@@ -122,17 +162,20 @@ export const QRScannerScreen: React.FC = () => {
   }
 
   // Permission denied
-  if (hasPermission === false) {
+  if (permission === 'denied') {
     return (
       <View style={styles.centered}>
         <Text style={styles.permissionIcon}>📷</Text>
-        <Text style={styles.permissionTitle}>Acceso a camara requerido</Text>
+        <Text style={styles.permissionTitle}>Acceso a la cámara requerido</Text>
         <Text style={styles.permissionText}>
-          BoxFinder necesita acceso a la camara para escanear codigos QR de tus
-          contenedores.
+          BoxFinder necesita acceso a la cámara para escanear los códigos QR de
+          tus cajas. Actívalo en Ajustes.
         </Text>
-        <TouchableOpacity style={styles.settingsButton} onPress={openSettings}>
-          <Text style={styles.settingsButtonText}>Abrir Configuracion</Text>
+        <TouchableOpacity
+          style={styles.settingsButton}
+          onPress={openSettings}
+          accessibilityRole="button">
+          <Text style={styles.settingsButtonText}>Abrir Ajustes</Text>
         </TouchableOpacity>
       </View>
     );
@@ -143,9 +186,9 @@ export const QRScannerScreen: React.FC = () => {
     return (
       <View style={styles.centered}>
         <Text style={styles.permissionIcon}>⚠️</Text>
-        <Text style={styles.permissionTitle}>Camara no disponible</Text>
+        <Text style={styles.permissionTitle}>Cámara no disponible</Text>
         <Text style={styles.permissionText}>
-          No se pudo acceder a la camara del dispositivo.
+          No se pudo acceder a la cámara del dispositivo.
         </Text>
       </View>
     );
@@ -166,7 +209,7 @@ export const QRScannerScreen: React.FC = () => {
         <View style={styles.header}>
           <Text style={styles.headerTitle}>Escanear QR</Text>
           <Text style={styles.headerSubtitle}>
-            Apunta al codigo QR del contenedor
+            Apunta al código QR de la caja
           </Text>
         </View>
 
@@ -182,14 +225,14 @@ export const QRScannerScreen: React.FC = () => {
         {isProcessing && (
           <View style={styles.processingOverlay}>
             <ActivityIndicator size="large" color="#e94560" />
-            <Text style={styles.processingText}>Buscando contenedor...</Text>
+            <Text style={styles.processingText}>Buscando caja...</Text>
           </View>
         )}
 
         {/* Bottom info */}
         <View style={styles.bottomInfo}>
           <Text style={styles.infoText}>
-            Escanea el codigo QR de un contenedor para ver su contenido
+            Escanea el código QR de una caja para ver su contenido
           </Text>
         </View>
       </View>

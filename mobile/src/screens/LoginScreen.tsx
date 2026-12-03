@@ -13,6 +13,7 @@ import {
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {RootStackParamList} from '../types';
 import {useStore} from '../store/useStore';
+import {describeApiError, isTransientError} from '../services/errors';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Login'>;
@@ -24,19 +25,28 @@ export const LoginScreen: React.FC<Props> = ({navigation}) => {
   const [loading, setLoading] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState('');
   const login = useStore(state => state.login);
+  const sessionExpired = useStore(state => state.sessionExpired);
+  const clearSessionExpired = useStore(state => state.clearSessionExpired);
+
+  const dismissExpired = () => {
+    if (sessionExpired) {
+      clearSessionExpired();
+    }
+  };
 
   const handleLogin = async () => {
     if (!email.trim() || !password.trim()) {
-      Alert.alert('Error', 'Por favor ingresa email y contrasena');
+      Alert.alert('Error', 'Por favor ingresa tu correo y contraseña');
       return;
     }
+    dismissExpired();
 
     setLoading(true);
     setLoadingMessage('Conectando...');
 
     // Retry logic for cold start
     const maxRetries = 3;
-    let lastError: any;
+    let lastError: unknown;
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
@@ -45,35 +55,22 @@ export const LoginScreen: React.FC<Props> = ({navigation}) => {
         }
         await login(email, password);
         return; // Success - exit the function
-      } catch (error: any) {
+      } catch (error) {
         lastError = error;
 
-        // If it's not a network/timeout error, don't retry
-        const isNetworkError =
-          !error.response ||
-          error.code === 'ECONNABORTED' ||
-          error.code === 'ERR_NETWORK' ||
-          error.message === 'Network Error';
-
-        if (!isNetworkError || attempt === maxRetries) {
+        // Solo se reintenta sin conexión o por timeout (servidor arrancando)
+        if (!isTransientError(error) || attempt === maxRetries) {
           break;
         }
 
         // Wait before retry
-        setLoadingMessage('El servidor esta iniciando, espera un momento...');
+        setLoadingMessage('El servidor está iniciando, espera un momento...');
         await new Promise<void>(resolve => setTimeout(resolve, 2000));
       }
     }
 
     // All retries failed
-    let errorMessage = 'Error al iniciar sesion. Por favor intenta de nuevo.';
-    if (lastError.response?.data?.message) {
-      errorMessage = lastError.response.data.message;
-    } else if (lastError.response?.status === 401) {
-      errorMessage = 'Email o contrasena incorrectos';
-    }
-
-    Alert.alert('Error', errorMessage);
+    Alert.alert('No se pudo iniciar sesión', describeApiError(lastError).message);
     setLoading(false);
     setLoadingMessage('');
   };
@@ -86,13 +83,24 @@ export const LoginScreen: React.FC<Props> = ({navigation}) => {
         <Text style={styles.title}>BoxFinder</Text>
         <Text style={styles.subtitle}>Organiza tu hogar con IA</Text>
 
+        {sessionExpired && (
+          <View style={styles.expiredBanner}>
+            <Text style={styles.expiredText}>
+              Tu sesión venció. Inicia sesión de nuevo.
+            </Text>
+          </View>
+        )}
+
         <View style={styles.form}>
           <TextInput
             style={styles.input}
-            placeholder="Email"
+            placeholder="Correo"
             placeholderTextColor="#999"
             value={email}
-            onChangeText={setEmail}
+            onChangeText={text => {
+              dismissExpired();
+              setEmail(text);
+            }}
             keyboardType="email-address"
             autoCapitalize="none"
             autoCorrect={false}
@@ -100,17 +108,21 @@ export const LoginScreen: React.FC<Props> = ({navigation}) => {
 
           <TextInput
             style={styles.input}
-            placeholder="Contrasena"
+            placeholder="Contraseña"
             placeholderTextColor="#999"
             value={password}
-            onChangeText={setPassword}
+            onChangeText={text => {
+              dismissExpired();
+              setPassword(text);
+            }}
             secureTextEntry
           />
 
           <TouchableOpacity
             style={[styles.button, loading && styles.buttonDisabled]}
             onPress={handleLogin}
-            disabled={loading}>
+            disabled={loading}
+            accessibilityRole="button">
             {loading ? (
               <View style={styles.loadingContainer}>
                 <ActivityIndicator color="#fff" />
@@ -119,15 +131,16 @@ export const LoginScreen: React.FC<Props> = ({navigation}) => {
                 ) : null}
               </View>
             ) : (
-              <Text style={styles.buttonText}>Iniciar Sesion</Text>
+              <Text style={styles.buttonText}>Iniciar sesión</Text>
             )}
           </TouchableOpacity>
 
           <TouchableOpacity
             style={styles.linkButton}
-            onPress={() => navigation.navigate('Register')}>
+            onPress={() => navigation.navigate('Register')}
+            accessibilityRole="button">
             <Text style={styles.linkText}>
-              No tienes cuenta? <Text style={styles.linkBold}>Registrate</Text>
+              ¿No tienes cuenta? <Text style={styles.linkBold}>Regístrate</Text>
             </Text>
           </TouchableOpacity>
         </View>
@@ -137,6 +150,17 @@ export const LoginScreen: React.FC<Props> = ({navigation}) => {
 };
 
 const styles = StyleSheet.create({
+  expiredBanner: {
+    backgroundColor: '#5a1e2b',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 16,
+  },
+  expiredText: {
+    color: '#fff',
+    fontSize: 14,
+    textAlign: 'center',
+  },
   container: {
     flex: 1,
     backgroundColor: '#1a1a2e',

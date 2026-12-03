@@ -5,6 +5,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
 import { JwtStrategy } from './jwt.strategy';
+import { getJwtExpiresIn, getJwtSecret } from './jwt-config';
 
 @Module({
   imports: [
@@ -12,9 +13,10 @@ import { JwtStrategy } from './jwt.strategy';
     JwtModule.registerAsync({
       imports: [ConfigModule],
       useFactory: (configService: ConfigService) => ({
-        secret: configService.get<string>('JWT_SECRET') || 'default-secret',
+        secret: getJwtSecret(configService),
         signOptions: {
-          expiresIn: '7d',
+          // ms acepta '30d', '12h', etc.
+          expiresIn: getJwtExpiresIn(configService) as any,
         },
       }),
       inject: [ConfigService],

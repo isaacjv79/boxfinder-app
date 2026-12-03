@@ -50,9 +50,7 @@ function MainTabs() {
         component={HomeScreen}
         options={{
           tabBarLabel: 'Inicio',
-          tabBarIcon: ({color}) => (
-            <TabIcon icon="📦" color={color} />
-          ),
+          tabBarIcon: renderHomeIcon,
         }}
       />
       <Tab.Screen
@@ -60,9 +58,7 @@ function MainTabs() {
         component={QRScannerScreen}
         options={{
           tabBarLabel: 'Escanear',
-          tabBarIcon: ({color}) => (
-            <TabIcon icon="📷" color={color} />
-          ),
+          tabBarIcon: renderScannerIcon,
         }}
       />
       <Tab.Screen
@@ -70,9 +66,7 @@ function MainTabs() {
         component={SearchScreen}
         options={{
           tabBarLabel: 'Buscar',
-          tabBarIcon: ({color}) => (
-            <TabIcon icon="🔍" color={color} />
-          ),
+          tabBarIcon: renderSearchIcon,
         }}
       />
       <Tab.Screen
@@ -80,20 +74,45 @@ function MainTabs() {
         component={SettingsScreen}
         options={{
           tabBarLabel: 'Config',
-          tabBarIcon: ({color}) => (
-            <TabIcon icon="⚙️" color={color} />
-          ),
+          tabBarIcon: renderSettingsIcon,
         }}
       />
     </Tab.Navigator>
   );
 }
 
-function TabIcon({icon}: {icon: string; color: string}) {
+function TabIcon({
+  icon,
+  color,
+  focused,
+}: {
+  icon: string;
+  color: string;
+  focused: boolean;
+}) {
+  // Los emojis ignoran `color`: la pestaña inactiva se atenúa con opacidad.
   return (
-    <Text style={styles.tabIconText}>{icon}</Text>
+    <Text
+      style={[styles.tabIconText, {color}, !focused && styles.tabIconInactive]}>
+      {icon}
+    </Text>
   );
 }
+
+type TabIconProps = {color: string; focused: boolean};
+
+const renderHomeIcon = ({color, focused}: TabIconProps) => (
+  <TabIcon icon="📦" color={color} focused={focused} />
+);
+const renderScannerIcon = ({color, focused}: TabIconProps) => (
+  <TabIcon icon="📷" color={color} focused={focused} />
+);
+const renderSearchIcon = ({color, focused}: TabIconProps) => (
+  <TabIcon icon="🔍" color={color} focused={focused} />
+);
+const renderSettingsIcon = ({color, focused}: TabIconProps) => (
+  <TabIcon icon="⚙️" color={color} focused={focused} />
+);
 
 function App() {
   const {isAuthenticated, isLoading, loadAuthState} = useStore();
@@ -158,6 +177,9 @@ const styles = StyleSheet.create({
   },
   tabIconText: {
     fontSize: 22,
+  },
+  tabIconInactive: {
+    opacity: 0.5,
   },
 });
 

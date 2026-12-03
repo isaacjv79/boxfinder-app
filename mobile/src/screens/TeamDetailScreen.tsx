@@ -1,4 +1,4 @@
-import React, {useState, useEffect, useCallback} from 'react';
+import React, {useState, useCallback, useRef} from 'react';
 import {
   View,
   Text,
@@ -15,6 +15,11 @@ import {useRoute, useNavigation, RouteProp, useFocusEffect} from '@react-navigat
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {RootStackParamList, TeamWithMembers, TeamMember} from '../types';
 import {api} from '../services/api';
+import {describeApiError} from '../services/errors';
+import {HIT_SLOP} from '../components/hitSlop';
+
+const initial = (value: string | null | undefined) =>
+  (value?.trim() || '?').charAt(0).toUpperCase();
 
 type RouteProps = RouteProp<RootStackParamList, 'TeamDetail'>;
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
@@ -30,23 +35,32 @@ export const TeamDetailScreen: React.FC = () => {
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviting, setInviting] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const hasDataRef = useRef(false);
 
-  const loadTeam = async () => {
+  const loadTeam = useCallback(async () => {
     try {
       const data = await api.getTeam(teamId);
+      hasDataRef.current = true;
       setTeam(data);
+      setLoadError(null);
     } catch (error) {
-      Alert.alert('Error', 'No se pudo cargar el equipo');
+      const message = describeApiError(error).message;
+      setLoadError(message);
+      // Si ya hay datos en pantalla se conservan y solo se avisa.
+      if (hasDataRef.current) {
+        Alert.alert('No se pudo actualizar el equipo', message);
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, [teamId]);
 
   useFocusEffect(
     useCallback(() => {
       loadTeam();
-    }, [teamId]),
+    }, [loadTeam]),
   );
 
   const handleRefresh = () => {
@@ -56,13 +70,13 @@ export const TeamDetailScreen: React.FC = () => {
 
   const handleInvite = async () => {
     if (!inviteEmail.trim()) {
-      Alert.alert('Error', 'El email es requerido');
+      Alert.alert('Error', 'El correo es requerido');
       return;
     }
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(inviteEmail.trim())) {
-      Alert.alert('Error', 'Ingresa un email valido');
+      Alert.alert('Error', 'Ingresa un correo válido');
       return;
     }
 
@@ -72,11 +86,9 @@ export const TeamDetailScreen: React.FC = () => {
       setInviteEmail('');
       setShowInviteModal(false);
       loadTeam();
-      Alert.alert('Exito', 'Miembro agregado correctamente');
-    } catch (error: any) {
-      const message =
-        error.response?.data?.message || 'No se pudo invitar al miembro';
-      Alert.alert('Error', message);
+      Alert.alert('Listo', 'Miembro agregado correctamente');
+    } catch (error) {
+      Alert.alert('No se pudo invitar al miembro', describeApiError(error).message);
     } finally {
       setInviting(false);
     }
@@ -84,20 +96,23 @@ export const TeamDetailScreen: React.FC = () => {
 
   const handleRemoveMember = (member: TeamMember) => {
     Alert.alert(
-      'Remover Miembro',
-      `¿Estas seguro de remover a ${member.userName} del equipo?`,
+      'Quitar miembro',
+      `¿Estás seguro de quitar a ${member.userName || member.userEmail || 'este miembro'} del equipo?`,
       [
         {text: 'Cancelar', style: 'cancel'},
         {
-          text: 'Remover',
+          text: 'Quitar',
           style: 'destructive',
           onPress: async () => {
             try {
               await api.removeTeamMember(teamId, member.id);
               loadTeam();
-              Alert.alert('Exito', 'Miembro removido');
+              Alert.alert('Listo', 'Miembro quitado del equipo');
             } catch (error) {
-              Alert.alert('Error', 'No se pudo remover al miembro');
+              Alert.alert(
+                'No se pudo quitar al miembro',
+                describeApiError(error).message,
+              );
             }
           },
         },
@@ -107,8 +122,8 @@ export const TeamDetailScreen: React.FC = () => {
 
   const handleDeleteTeam = () => {
     Alert.alert(
-      'Eliminar Equipo',
-      '¿Estas seguro de eliminar este equipo? Los contenedores compartidos volveran a ser privados.',
+      'Eliminar equipo',
+      '¿Estás seguro de eliminar este equipo? Las cajas compartidas volverán a ser privadas.',
       [
         {text: 'Cancelar', style: 'cancel'},
         {
@@ -117,10 +132,13 @@ export const TeamDetailScreen: React.FC = () => {
           onPress: async () => {
             try {
               await api.deleteTeam(teamId);
-              Alert.alert('Exito', 'Equipo eliminado');
+              Alert.alert('Listo', 'Equipo eliminado');
               navigation.goBack();
             } catch (error) {
-              Alert.alert('Error', 'No se pudo eliminar el equipo');
+              Alert.alert(
+                'No se pudo eliminar el equipo',
+                describeApiError(error).message,
+              );
             }
           },
         },
@@ -154,11 +172,11 @@ export const TeamDetailScreen: React.FC = () => {
     <View style={styles.memberCard}>
       <View style={styles.memberAvatar}>
         <Text style={styles.memberAvatarText}>
-          {item.userName.charAt(0).toUpperCase()}
+          {initial(item.userName || item.userEmail)}
         </Text>
       </View>
       <View style={styles.memberInfo}>
-        <Text style={styles.memberName}>{item.userName}</Text>
+        <Text style={styles.memberName}>{item.userName || 'Sin nombre'}</Text>
         <Text style={styles.memberEmail}>{item.userEmail}</Text>
       </View>
       <View style={[styles.roleBadge, {backgroundColor: getRoleColor(item.role)}]}>
@@ -167,7 +185,10 @@ export const TeamDetailScreen: React.FC = () => {
       {item.role !== 'admin' && (
         <TouchableOpacity
           style={styles.removeButton}
-          onPress={() => handleRemoveMember(item)}>
+          onPress={() => handleRemoveMember(item)}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel={`Quitar a ${item.userName || item.userEmail} del equipo`}>
           <Text style={styles.removeButtonText}>x</Text>
         </TouchableOpacity>
       )}
@@ -185,7 +206,25 @@ export const TeamDetailScreen: React.FC = () => {
   if (!team) {
     return (
       <View style={styles.centered}>
-        <Text style={styles.errorText}>Equipo no encontrado</Text>
+        <Text style={styles.errorText}>
+          {loadError ?? 'Equipo no encontrado'}
+        </Text>
+        <TouchableOpacity
+          style={styles.inviteButton}
+          onPress={() => {
+            setLoading(true);
+            loadTeam();
+          }}
+          accessibilityRole="button">
+          <Text style={styles.inviteButtonText}>Reintentar</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.backButton}
+          onPress={() => navigation.goBack()}
+          accessibilityRole="button"
+          accessibilityLabel="Volver">
+          <Text style={styles.backButtonText}>{'<'}</Text>
+        </TouchableOpacity>
       </View>
     );
   }
@@ -196,13 +235,19 @@ export const TeamDetailScreen: React.FC = () => {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => navigation.goBack()}>
+          onPress={() => navigation.goBack()}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel="Volver">
           <Text style={styles.backButtonText}>{'<'}</Text>
         </TouchableOpacity>
         <Text style={styles.headerTitle}>{team.name}</Text>
         <TouchableOpacity
           style={styles.deleteButton}
-          onPress={handleDeleteTeam}>
+          onPress={handleDeleteTeam}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel="Eliminar equipo">
           <Text style={styles.deleteButtonText}>🗑</Text>
         </TouchableOpacity>
       </View>
@@ -211,7 +256,7 @@ export const TeamDetailScreen: React.FC = () => {
       <View style={styles.teamInfo}>
         <View style={styles.teamIcon}>
           <Text style={styles.teamIconText}>
-            {team.name.charAt(0).toUpperCase()}
+            {initial(team.name)}
           </Text>
         </View>
         <Text style={styles.teamName}>{team.name}</Text>
@@ -225,7 +270,9 @@ export const TeamDetailScreen: React.FC = () => {
         <Text style={styles.sectionTitle}>Miembros</Text>
         <TouchableOpacity
           style={styles.inviteButton}
-          onPress={() => setShowInviteModal(true)}>
+          onPress={() => setShowInviteModal(true)}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button">
           <Text style={styles.inviteButtonText}>+ Invitar</Text>
         </TouchableOpacity>
       </View>
@@ -257,9 +304,9 @@ export const TeamDetailScreen: React.FC = () => {
         onRequestClose={() => setShowInviteModal(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>Invitar Miembro</Text>
+            <Text style={styles.modalTitle}>Invitar miembro</Text>
             <Text style={styles.modalSubtitle}>
-              Ingresa el email del usuario registrado
+              Ingresa el correo de un usuario registrado
             </Text>
             <TextInput
               style={styles.modalInput}

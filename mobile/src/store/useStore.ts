@@ -1,36 +1,44 @@
 import {create} from 'zustand';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import {User, Container, Item} from '../types';
-import {api} from '../services/api';
-import {syncQueue} from '../services/syncQueue';
+import {api, isFromCache, setUnauthorizedHandler} from '../services/api';
+import {syncQueue, SyncProcessResult} from '../services/syncQueue';
+import {networkStatus} from '../services/networkStatus';
+import {describeApiError, getErrorStatus} from '../services/errors';
+import {setStorageUser} from '../services/storageScope';
+import {logger, errorInfo} from '../services/logger';
 
 interface AppState {
-  // Auth state
+  // Auth
   user: User | null;
-  token: string | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  /** true tras un 401: la pantalla de Login puede avisar «tu sesión expiró». */
+  sessionExpired: boolean;
 
-  // Container state
+  // Cajas
   containers: Container[];
-  selectedContainer: Container | null;
+  containersError: string | null;
+  /** true si `containers` vino de la caché por fallo de red/timeout. */
+  isOfflineData: boolean;
 
-  // Search state
+  // Búsqueda
   searchResults: Item[];
-  searchQuery: string;
+  searchError: string | null;
+  /** true si `searchResults` vino de la búsqueda local (sin red). */
+  searchFromCache: boolean;
 
-  // Offline state
-  isOffline: boolean;
+  // Sincronización
   pendingSyncCount: number;
+  failedSyncCount: number;
 
-  // Actions
-  setUser: (user: User | null) => void;
-  setToken: (token: string | null) => void;
+  // Acciones
   loadAuthState: () => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string, name: string) => Promise<void>;
   logout: () => Promise<void>;
-  deleteAccount: () => Promise<void>;
+  /** B5: lanza el error de la API (401 = contraseña incorrecta, NO cierra sesión). */
+  deleteAccount: (password: string) => Promise<void>;
+  clearSessionExpired: () => void;
 
   loadContainers: () => Promise<void>;
   addContainer: (
@@ -41,51 +49,72 @@ interface AppState {
     color?: string,
     parentId?: string,
     teamId?: string,
+    qrCode?: string,
   ) => Promise<Container>;
   deleteContainer: (id: string) => Promise<void>;
-  setSelectedContainer: (container: Container | null) => void;
 
   searchItems: (query: string) => Promise<void>;
   clearSearch: () => void;
 
-  // Offline actions
-  setOfflineStatus: (isOffline: boolean) => void;
   updatePendingSyncCount: () => Promise<void>;
-  syncPendingOperations: () => Promise<{success: number; failed: number}>;
+  syncPendingOperations: () => Promise<SyncProcessResult>;
+  /** Lee la cola real (no el contador en memoria). */
+  hasPendingSync: () => Promise<boolean>;
+  clearFailedSync: () => Promise<void>;
 }
 
-export const useStore = create<AppState>((set, get) => ({
-  // Initial state
-  user: null,
-  token: null,
+// Estado de datos que se reinicia al cerrar sesión o expirar.
+const initialDataState = {
+  user: null as User | null,
   isAuthenticated: false,
-  isLoading: true,
-  containers: [],
-  selectedContainer: null,
-  searchResults: [],
-  searchQuery: '',
-  isOffline: false,
+  containers: [] as Container[],
+  containersError: null as string | null,
+  isOfflineData: false,
+  searchResults: [] as Item[],
+  searchError: null as string | null,
+  searchFromCache: false,
   pendingSyncCount: 0,
+  failedSyncCount: 0,
+};
 
-  // Auth actions
-  setUser: user => set({user, isAuthenticated: !!user}),
-  setToken: token => set({token}),
+// Descarta respuestas de búsqueda que llegan fuera de orden.
+let searchRequestId = 0;
+
+export const useStore = create<AppState>((set, get) => ({
+  ...initialDataState,
+  isLoading: true,
+  sessionExpired: false,
 
   loadAuthState: async () => {
     try {
-      const [token, userStr] = await Promise.all([
-        AsyncStorage.getItem('token'),
-        AsyncStorage.getItem('user'),
-      ]);
-
-      if (token && userStr) {
-        const user = JSON.parse(userStr);
-        set({token, user, isAuthenticated: true, isLoading: false});
-      } else {
+      const session = await api.getStoredSession();
+      if (!session) {
         set({isLoading: false});
+        return;
       }
+      const online = await networkStatus.checkConnection();
+      if (online) {
+        try {
+          const user = await api.getProfile();
+          set({user, isAuthenticated: true, isLoading: false});
+          return;
+        } catch (error) {
+          if (getErrorStatus(error) === 401) {
+            // El interceptor ya llamó al manejador de sesión expirada.
+            set({isLoading: false});
+            return;
+          }
+          // Red/timeout/5xx: se entra con la caché.
+          logger.warn('No se pudo validar la sesión', errorInfo(error));
+        }
+      }
+      set({
+        user: session.user,
+        isAuthenticated: true,
+        isLoading: false,
+      });
     } catch (error) {
-      console.error('Error loading auth state:', error);
+      logger.error('Error cargando sesión', errorInfo(error));
       set({isLoading: false});
     }
   },
@@ -94,8 +123,8 @@ export const useStore = create<AppState>((set, get) => ({
     const response = await api.login(email, password);
     set({
       user: response.user,
-      token: response.access_token,
       isAuthenticated: true,
+      sessionExpired: false,
     });
   },
 
@@ -103,46 +132,41 @@ export const useStore = create<AppState>((set, get) => ({
     const response = await api.register(email, password, name);
     set({
       user: response.user,
-      token: response.access_token,
       isAuthenticated: true,
+      sessionExpired: false,
     });
   },
 
   logout: async () => {
+    searchRequestId++;
     await api.logout();
-    set({
-      user: null,
-      token: null,
-      isAuthenticated: false,
-      containers: [],
-      selectedContainer: null,
-      searchResults: [],
-    });
+    set({...initialDataState, sessionExpired: false, isLoading: false});
   },
 
-  deleteAccount: async () => {
-    await api.deleteAccount();
-    set({
-      user: null,
-      token: null,
-      isAuthenticated: false,
-      containers: [],
-      selectedContainer: null,
-      searchResults: [],
-    });
+  deleteAccount: async password => {
+    await api.deleteAccount(password);
+    searchRequestId++;
+    set({...initialDataState, sessionExpired: false, isLoading: false});
   },
 
-  // Container actions
+  clearSessionExpired: () => set({sessionExpired: false}),
+
   loadContainers: async () => {
     try {
       const containers = await api.getContainers();
-      set({containers});
+      set({
+        containers,
+        containersError: null,
+        isOfflineData: isFromCache(containers),
+      });
     } catch (error) {
-      console.error('Error loading containers:', error);
+      logger.error('Error cargando cajas', errorInfo(error));
+      // Se conserva lo que ya había en pantalla, pero con el error visible.
+      set({containersError: describeApiError(error).message});
     }
   },
 
-  addContainer: async (name, row, column, description, color, parentId, teamId) => {
+  addContainer: async (name, row, column, description, color, parentId, teamId, qrCode) => {
     const container = await api.createContainer({
       name,
       row,
@@ -151,8 +175,11 @@ export const useStore = create<AppState>((set, get) => ({
       color,
       parentId,
       teamId,
+      qrCode,
     });
-    set(state => ({containers: [...state.containers, container]}));
+    set(state => ({
+      containers: [...state.containers.filter(c => c.id !== container.id), container],
+    }));
     return container;
   },
 
@@ -163,40 +190,88 @@ export const useStore = create<AppState>((set, get) => ({
     }));
   },
 
-  setSelectedContainer: container => set({selectedContainer: container}),
-
-  // Search actions
   searchItems: async query => {
-    set({searchQuery: query});
+    const requestId = ++searchRequestId;
     if (query.trim().length < 2) {
-      set({searchResults: []});
+      set({searchResults: [], searchError: null, searchFromCache: false});
       return;
     }
     try {
-      const results = await api.searchItems(query);
-      set({searchResults: results});
+      const results = await api.searchItems(query.trim());
+      if (requestId !== searchRequestId) {
+        return;
+      }
+      set({
+        searchResults: results,
+        searchError: null,
+        searchFromCache: isFromCache(results),
+      });
     } catch (error) {
-      console.error('Error searching items:', error);
+      if (requestId !== searchRequestId) {
+        return;
+      }
+      logger.error('Error buscando', errorInfo(error));
+      set({
+        searchResults: [],
+        searchError: describeApiError(error).message,
+        searchFromCache: false,
+      });
     }
   },
 
-  clearSearch: () => set({searchResults: [], searchQuery: ''}),
-
-  // Offline actions
-  setOfflineStatus: isOffline => set({isOffline}),
+  clearSearch: () => {
+    searchRequestId++;
+    set({searchResults: [], searchError: null, searchFromCache: false});
+  },
 
   updatePendingSyncCount: async () => {
-    const count = await syncQueue.getPendingCount();
-    set({pendingSyncCount: count});
+    const [pending, failed] = await Promise.all([
+      syncQueue.getPendingCount(),
+      syncQueue.getFailedCount(),
+    ]);
+    set({pendingSyncCount: pending, failedSyncCount: failed});
   },
 
   syncPendingOperations: async () => {
     const result = await api.processSyncQueue();
-    // Refresh data after sync
-    if (result.success > 0) {
+    if (result.success > 0 && get().isAuthenticated) {
       await get().loadContainers();
-      await get().updatePendingSyncCount();
     }
     return result;
   },
+
+  hasPendingSync: () => syncQueue.hasPending(),
+
+  clearFailedSync: () => syncQueue.clearFailed(),
 }));
+
+// 401 en cualquier llamada autenticada → sesión expirada. Se conservan caché y
+// cola en disco (por usuario) para cuando vuelva a entrar la misma cuenta.
+setUnauthorizedHandler(() => {
+  searchRequestId++;
+  setStorageUser(null);
+  useStore.setState({
+    ...initialDataState,
+    isLoading: false,
+    sessionExpired: true,
+  });
+});
+
+// Contadores de pendientes/fallidas siempre al día.
+syncQueue.addListener((pending, failed) => {
+  const {pendingSyncCount, failedSyncCount} = useStore.getState();
+  if (pendingSyncCount !== pending || failedSyncCount !== failed) {
+    useStore.setState({pendingSyncCount: pending, failedSyncCount: failed});
+  }
+});
+
+// Caja temporal sincronizada → reemplazar el id en pantalla.
+syncQueue.addRemapListener((tempId, realId) => {
+  useStore.setState(state => ({
+    containers: state.containers.map(c => {
+      if (c.id === tempId) return {...c, id: realId};
+      if (c.parentId === tempId) return {...c, parentId: realId};
+      return c;
+    }),
+  }));
+});

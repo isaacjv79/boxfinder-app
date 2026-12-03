@@ -1,4 +1,4 @@
-import React, {useState, useEffect, useCallback} from 'react';
+import React, {useState, useCallback} from 'react';
 import {
   View,
   Text,
@@ -15,6 +15,9 @@ import {useNavigation, useFocusEffect} from '@react-navigation/native';
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {RootStackParamList, Team} from '../types';
 import {api} from '../services/api';
+import {describeApiError} from '../services/errors';
+import {HIT_SLOP} from '../components/hitSlop';
+import {RefreshErrorBanner} from '../components/RefreshErrorBanner';
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
@@ -26,23 +29,25 @@ export const TeamsScreen: React.FC = () => {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newTeamName, setNewTeamName] = useState('');
   const [creating, setCreating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const loadTeams = async () => {
+  const loadTeams = useCallback(async () => {
     try {
       const data = await api.getTeams();
       setTeams(data);
-    } catch (error) {
-      Alert.alert('Error', 'No se pudieron cargar los equipos');
+      setError(null);
+    } catch (err) {
+      setError(describeApiError(err).message);
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
       loadTeams();
-    }, []),
+    }, [loadTeams]),
   );
 
   const handleRefresh = () => {
@@ -62,9 +67,9 @@ export const TeamsScreen: React.FC = () => {
       setNewTeamName('');
       setShowCreateModal(false);
       loadTeams();
-      Alert.alert('Exito', 'Equipo creado correctamente');
-    } catch (error) {
-      Alert.alert('Error', 'No se pudo crear el equipo');
+      Alert.alert('Listo', 'Equipo creado correctamente');
+    } catch (err) {
+      Alert.alert('No se pudo crear el equipo', describeApiError(err).message);
     } finally {
       setCreating(false);
     }
@@ -73,10 +78,11 @@ export const TeamsScreen: React.FC = () => {
   const renderTeamItem = ({item}: {item: Team}) => (
     <TouchableOpacity
       style={styles.teamCard}
-      onPress={() => navigation.navigate('TeamDetail', {teamId: item.id})}>
+      onPress={() => navigation.navigate('TeamDetail', {teamId: item.id})}
+      accessibilityRole="button">
       <View style={styles.teamIcon}>
         <Text style={styles.teamIconText}>
-          {item.name.charAt(0).toUpperCase()}
+          {(item.name || '?').charAt(0).toUpperCase()}
         </Text>
       </View>
       <View style={styles.teamInfo}>
@@ -84,7 +90,7 @@ export const TeamsScreen: React.FC = () => {
         <Text style={styles.teamMeta}>
           {item.memberCount} {item.memberCount === 1 ? 'miembro' : 'miembros'}
         </Text>
-        {item.ownerName && (
+        {!!item.ownerName && (
           <Text style={styles.teamOwner}>Creado por: {item.ownerName}</Text>
         )}
       </View>
@@ -106,47 +112,73 @@ export const TeamsScreen: React.FC = () => {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => navigation.goBack()}>
+          onPress={() => navigation.goBack()}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel="Volver">
           <Text style={styles.backButtonText}>{'<'}</Text>
         </TouchableOpacity>
         <Text style={styles.headerTitle}>Equipos</Text>
         <TouchableOpacity
           style={styles.addButton}
-          onPress={() => setShowCreateModal(true)}>
+          onPress={() => setShowCreateModal(true)}
+          hitSlop={{top: 6, bottom: 6, left: 6, right: 6}}
+          accessibilityRole="button"
+          accessibilityLabel="Crear equipo">
           <Text style={styles.addButtonText}>+</Text>
         </TouchableOpacity>
       </View>
 
       {/* Team List */}
-      {teams.length === 0 ? (
-        <View style={styles.emptyState}>
-          <Text style={styles.emptyIcon}>👥</Text>
-          <Text style={styles.emptyTitle}>Sin equipos</Text>
-          <Text style={styles.emptyText}>
-            Crea un equipo para compartir contenedores con tu familia o
-            companeros
-          </Text>
-          <TouchableOpacity
-            style={styles.createButton}
-            onPress={() => setShowCreateModal(true)}>
-            <Text style={styles.createButtonText}>Crear Equipo</Text>
-          </TouchableOpacity>
-        </View>
-      ) : (
-        <FlatList
-          data={teams}
-          renderItem={renderTeamItem}
-          keyExtractor={item => item.id}
-          contentContainerStyle={styles.listContent}
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={handleRefresh}
-              tintColor="#e94560"
-            />
-          }
-        />
-      )}
+      <RefreshErrorBanner error={error} hasData={teams.length > 0} onRetry={handleRefresh} />
+      <FlatList
+        data={teams}
+        renderItem={renderTeamItem}
+        keyExtractor={item => item.id}
+        contentContainerStyle={[
+          styles.listContent,
+          teams.length === 0 && styles.listContentEmpty,
+        ]}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
+            tintColor="#e94560"
+          />
+        }
+        ListEmptyComponent={
+          error ? (
+            <View style={styles.emptyState}>
+              <Text style={styles.emptyIcon}>⚠️</Text>
+              <Text style={styles.emptyTitle}>
+                No se pudieron cargar los equipos
+              </Text>
+              <Text style={styles.emptyText}>{error}</Text>
+              <TouchableOpacity
+                style={styles.createButton}
+                onPress={handleRefresh}
+                accessibilityRole="button">
+                <Text style={styles.createButtonText}>Reintentar</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={styles.emptyState}>
+              <Text style={styles.emptyIcon}>👥</Text>
+              <Text style={styles.emptyTitle}>Sin equipos</Text>
+              <Text style={styles.emptyText}>
+                Crea un equipo para compartir cajas con tu familia o
+                compañeros
+              </Text>
+              <TouchableOpacity
+                style={styles.createButton}
+                onPress={() => setShowCreateModal(true)}
+                accessibilityRole="button">
+                <Text style={styles.createButtonText}>Crear equipo</Text>
+              </TouchableOpacity>
+            </View>
+          )
+        }
+      />
 
       {/* Create Team Modal */}
       <Modal
@@ -156,7 +188,7 @@ export const TeamsScreen: React.FC = () => {
         onRequestClose={() => setShowCreateModal(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>Crear Equipo</Text>
+            <Text style={styles.modalTitle}>Crear equipo</Text>
             <TextInput
               style={styles.modalInput}
               placeholder="Nombre del equipo"
@@ -242,6 +274,9 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 24,
     fontWeight: 'bold',
+  },
+  listContentEmpty: {
+    flexGrow: 1,
   },
   listContent: {
     padding: 16,

@@ -1,5 +1,9 @@
 version: '3.8'
 
+# Variables: crea un archivo .env junto a este compose (ver .env.example).
+# JWT_SECRET es obligatorio (>= 32 caracteres). POSTGRES_PASSWORD tiene un
+# valor por defecto SOLO PARA DESARROLLO LOCAL: en producción defínelo.
+
 services:
   boxfinder-api:
     build: .
@@ -8,10 +12,15 @@ services:
     ports:
       - "127.0.0.1:3003:3000"
     environment:
-      - DATABASE_URL=postgresql://boxfinder:boxfinder_secret_2024@boxfinder-db:5432/boxfinder?schema=public
-      - JWT_SECRET=boxfinder_jwt_secret_key_change_in_production_2024
+      - DATABASE_URL=postgresql://boxfinder:${POSTGRES_PASSWORD:-solo_local_no_usar_en_produccion}@boxfinder-db:5432/boxfinder?schema=public
+      - JWT_SECRET=${JWT_SECRET:?Define JWT_SECRET (>= 32 caracteres)}
+      - JWT_EXPIRES_IN=${JWT_EXPIRES_IN:-30d}
       - NODE_ENV=production
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - VISION_MODEL=${VISION_MODEL:-}
+      - CLOUDINARY_CLOUD_NAME=${CLOUDINARY_CLOUD_NAME:-}
+      - CLOUDINARY_API_KEY=${CLOUDINARY_API_KEY:-}
+      - CLOUDINARY_API_SECRET=${CLOUDINARY_API_SECRET:-}
     depends_on:
       boxfinder-db:
         condition: service_healthy
@@ -24,7 +33,7 @@ services:
     restart: unless-stopped
     environment:
       - POSTGRES_USER=boxfinder
-      - POSTGRES_PASSWORD=boxfinder_secret_2024
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-solo_local_no_usar_en_produccion}
       - POSTGRES_DB=boxfinder
     volumes:
       - boxfinder-postgres-data:/var/lib/postgresql/data

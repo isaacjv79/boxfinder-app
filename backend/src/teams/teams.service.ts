@@ -5,6 +5,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { ContainerAccessService } from '../access/container-access.service';
 import {
   CreateTeamDto,
   UpdateTeamDto,
@@ -14,7 +15,10 @@ import {
 
 @Injectable()
 export class TeamsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private access: ContainerAccessService,
+  ) {}
 
   async create(userId: string, dto: CreateTeamDto) {
     const team = await this.prisma.team.create({
@@ -70,12 +74,12 @@ export class TeamsService {
     });
 
     if (!team) {
-      throw new NotFoundException('Team not found');
+      throw new NotFoundException('Equipo no encontrado');
     }
 
     const isMember = team.members.some((m) => m.userId === userId);
     if (!isMember && team.ownerId !== userId) {
-      throw new ForbiddenException('Not authorized');
+      throw new ForbiddenException('No eres miembro de este equipo');
     }
 
     return {
@@ -97,11 +101,11 @@ export class TeamsService {
     });
 
     if (!team) {
-      throw new NotFoundException('Team not found');
+      throw new NotFoundException('Equipo no encontrado');
     }
 
     if (team.ownerId !== userId) {
-      throw new ForbiddenException('Only team owner can update team');
+      throw new ForbiddenException('Solo el dueño del equipo puede modificarlo');
     }
 
     const updated = await this.prisma.team.update({
@@ -122,16 +126,16 @@ export class TeamsService {
     });
 
     if (!team) {
-      throw new NotFoundException('Team not found');
+      throw new NotFoundException('Equipo no encontrado');
     }
 
     if (team.ownerId !== userId) {
-      throw new ForbiddenException('Only team owner can delete team');
+      throw new ForbiddenException('Solo el dueño del equipo puede eliminarlo');
     }
 
     await this.prisma.team.delete({ where: { id: teamId } });
 
-    return { message: 'Team deleted successfully' };
+    return { message: 'Equipo eliminado' };
   }
 
   async inviteMember(userId: string, teamId: string, dto: InviteMemberDto) {
@@ -143,25 +147,26 @@ export class TeamsService {
     });
 
     if (!team) {
-      throw new NotFoundException('Team not found');
+      throw new NotFoundException('Equipo no encontrado');
     }
 
-    const userMembership = team.members.find((m) => m.userId === userId);
-    if (!userMembership || (userMembership.role !== 'admin' && team.ownerId !== userId)) {
-      throw new ForbiddenException('Only admins can invite members');
-    }
+    this.assertAdminOrOwner(
+      team,
+      userId,
+      'Solo los administradores pueden invitar miembros',
+    );
 
-    const invitedUser = await this.prisma.user.findUnique({
-      where: { email: dto.email },
+    const invitedUser = await this.prisma.user.findFirst({
+      where: { email: { equals: dto.email.trim(), mode: 'insensitive' } },
     });
 
     if (!invitedUser) {
-      throw new BadRequestException('User with this email not found');
+      throw new BadRequestException('No existe un usuario con ese correo');
     }
 
     const existingMember = team.members.find((m) => m.userId === invitedUser.id);
     if (existingMember) {
-      throw new BadRequestException('User is already a member');
+      throw new BadRequestException('Ese usuario ya es miembro del equipo');
     }
 
     const member = await this.prisma.teamMember.create({
@@ -193,20 +198,29 @@ export class TeamsService {
   ) {
     const team = await this.prisma.team.findUnique({
       where: { id: teamId },
-      include: { members: { select: { userId: true, role: true } } },
+      include: { members: { select: { id: true, userId: true, role: true } } },
     });
 
     if (!team) {
-      throw new NotFoundException('Team not found');
+      throw new NotFoundException('Equipo no encontrado');
     }
 
-    const userMembership = team.members.find((m) => m.userId === userId);
-    if (!userMembership || (userMembership.role !== 'admin' && team.ownerId !== userId)) {
-      throw new ForbiddenException('Only admins can update roles');
+    this.assertAdminOrOwner(
+      team,
+      userId,
+      'Solo los administradores pueden cambiar roles',
+    );
+
+    const target = team.members.find((m) => m.id === memberId);
+    if (!target) {
+      throw new NotFoundException('Miembro no encontrado en este equipo');
+    }
+    if (target.userId === team.ownerId) {
+      throw new BadRequestException('No se puede cambiar el rol del dueño del equipo');
     }
 
     const member = await this.prisma.teamMember.update({
-      where: { id: memberId },
+      where: { id: target.id },
       data: { role: dto.role },
       include: {
         user: { select: { name: true, email: true } },
@@ -230,50 +244,47 @@ export class TeamsService {
     });
 
     if (!team) {
-      throw new NotFoundException('Team not found');
+      throw new NotFoundException('Equipo no encontrado');
     }
 
     const userMembership = team.members.find((m) => m.userId === userId);
     const memberToRemove = team.members.find((m) => m.id === memberId);
 
     if (!memberToRemove) {
-      throw new NotFoundException('Member not found');
+      throw new NotFoundException('Miembro no encontrado en este equipo');
     }
 
-    // Can remove if: admin, owner, or removing self
+    // Puede quitar: dueño, admin o uno mismo
     const canRemove =
       team.ownerId === userId ||
       userMembership?.role === 'admin' ||
       memberToRemove.userId === userId;
 
     if (!canRemove) {
-      throw new ForbiddenException('Not authorized to remove this member');
+      throw new ForbiddenException('No tienes permiso para quitar a este miembro');
     }
 
-    // Cannot remove owner
+    // El dueño no se puede quitar
     if (memberToRemove.userId === team.ownerId) {
-      throw new BadRequestException('Cannot remove team owner');
+      throw new BadRequestException('No se puede quitar al dueño del equipo');
     }
 
-    await this.prisma.teamMember.delete({ where: { id: memberId } });
+    await this.prisma.teamMember.deleteMany({ where: { id: memberId, teamId } });
 
-    return { message: 'Member removed successfully' };
+    return { message: 'Miembro eliminado' };
   }
 
   async getTeamContainers(userId: string, teamId: string) {
     const team = await this.prisma.team.findUnique({
       where: { id: teamId },
-      include: { members: { select: { userId: true } } },
+      select: { id: true },
     });
 
     if (!team) {
-      throw new NotFoundException('Team not found');
+      throw new NotFoundException('Equipo no encontrado');
     }
 
-    const isMember = team.members.some((m) => m.userId === userId);
-    if (!isMember) {
-      throw new ForbiddenException('Not a team member');
-    }
+    await this.access.assertTeamMember(userId, teamId);
 
     const containers = await this.prisma.container.findMany({
       where: { teamId },
@@ -297,6 +308,18 @@ export class TeamsService {
       ownerName: c.user.name,
       createdAt: c.createdAt,
     }));
+  }
+
+  /** Regla «admin o dueño»: debe ser miembro y, además, admin o dueño del equipo. */
+  private assertAdminOrOwner(
+    team: { ownerId: string; members: { userId: string; role: string }[] },
+    userId: string,
+    message: string,
+  ): void {
+    const membership = team.members.find((m) => m.userId === userId);
+    if (!membership || (membership.role !== 'admin' && team.ownerId !== userId)) {
+      throw new ForbiddenException(message);
+    }
   }
 
   private formatTeam(team: any) {

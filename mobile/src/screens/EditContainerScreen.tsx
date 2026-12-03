@@ -11,8 +11,10 @@ import {
 } from 'react-native';
 import {useRoute, useNavigation, RouteProp} from '@react-navigation/native';
 import {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import {RootStackParamList, Container} from '../types';
+import {RootStackParamList} from '../types';
 import {api} from '../services/api';
+import {describeApiError} from '../services/errors';
+import {HIT_SLOP} from '../components/hitSlop';
 
 type RouteProps = RouteProp<RootStackParamList, 'EditContainer'>;
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
@@ -53,7 +55,7 @@ export const EditContainerScreen: React.FC = () => {
 
     const rowNumber = parseInt(row, 10);
     if (isNaN(rowNumber) || rowNumber < 1) {
-      Alert.alert('Error', 'La fila debe ser un numero valido');
+      Alert.alert('Error', 'La fila debe ser un número válido');
       return;
     }
 
@@ -66,11 +68,11 @@ export const EditContainerScreen: React.FC = () => {
         row: rowNumber,
         color,
       });
-      Alert.alert('Exito', 'Contenedor actualizado', [
+      Alert.alert('Listo', 'Caja actualizada', [
         {text: 'OK', onPress: () => navigation.goBack()},
       ]);
     } catch (error) {
-      Alert.alert('Error', 'No se pudo actualizar el contenedor');
+      Alert.alert('No se pudo actualizar la caja', describeApiError(error).message);
     } finally {
       setSaving(false);
     }
@@ -78,8 +80,8 @@ export const EditContainerScreen: React.FC = () => {
 
   const handleDelete = () => {
     Alert.alert(
-      'Eliminar Contenedor',
-      `Estas seguro de eliminar "${container.name}"? Se eliminaran todos los articulos dentro.`,
+      'Eliminar caja',
+      `¿Estás seguro de eliminar "${container.name}"? Se eliminarán todos los artículos que contiene.`,
       [
         {text: 'Cancelar', style: 'cancel'},
         {
@@ -90,7 +92,10 @@ export const EditContainerScreen: React.FC = () => {
               await api.deleteContainer(container.id);
               navigation.navigate('Main');
             } catch (error) {
-              Alert.alert('Error', 'No se pudo eliminar el contenedor');
+              Alert.alert(
+                'No se pudo eliminar la caja',
+                describeApiError(error).message,
+              );
             }
           },
         },
@@ -103,10 +108,13 @@ export const EditContainerScreen: React.FC = () => {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => navigation.goBack()}>
+          onPress={() => navigation.goBack()}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel="Volver">
           <Text style={styles.backButtonText}>{'<'}</Text>
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>Editar Contenedor</Text>
+        <Text style={styles.headerTitle}>Editar caja</Text>
         <View style={styles.placeholder} />
       </View>
 
@@ -116,16 +124,16 @@ export const EditContainerScreen: React.FC = () => {
           style={styles.input}
           value={name}
           onChangeText={setName}
-          placeholder="Nombre del contenedor"
+          placeholder="Nombre de la caja"
           placeholderTextColor="#666"
         />
 
-        <Text style={styles.label}>Descripcion (opcional)</Text>
+        <Text style={styles.label}>Descripción (opcional)</Text>
         <TextInput
           style={[styles.input, styles.textArea]}
           value={description}
           onChangeText={setDescription}
-          placeholder="Descripcion del contenedor"
+          placeholder="Descripción de la caja"
           placeholderTextColor="#666"
           multiline
           numberOfLines={3}
@@ -169,6 +177,10 @@ export const EditContainerScreen: React.FC = () => {
                 color === c && styles.colorSelected,
               ]}
               onPress={() => setColor(c)}
+              hitSlop={4}
+              accessibilityRole="button"
+              accessibilityLabel={`Color ${c}`}
+              accessibilityState={{selected: color === c}}
             />
           ))}
         </View>
@@ -180,12 +192,12 @@ export const EditContainerScreen: React.FC = () => {
           {saving ? (
             <ActivityIndicator color="#fff" />
           ) : (
-            <Text style={styles.saveButtonText}>Guardar Cambios</Text>
+            <Text style={styles.saveButtonText}>Guardar cambios</Text>
           )}
         </TouchableOpacity>
 
         <TouchableOpacity style={styles.deleteButton} onPress={handleDelete}>
-          <Text style={styles.deleteButtonText}>Eliminar Contenedor</Text>
+          <Text style={styles.deleteButtonText}>Eliminar caja</Text>
         </TouchableOpacity>
       </ScrollView>
     </View>
